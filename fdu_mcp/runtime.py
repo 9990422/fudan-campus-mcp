@@ -67,20 +67,28 @@ async def slot(root, group, count=1):
 
 
 class Backoff:
-    """Only repeated transient read failures of the same tool count."""
+    """Three consecutive transient failures within 60 seconds pause that tool for 20 s."""
     def __init__(self):
-        self.state = {}
+        self.failures = {}
+        self.until = {}
 
     def blocked(self, name):
-        return self.state.get(name, (0, 0))[1] > monotonic()
+        return self.until.get(name, 0) > monotonic()
 
     def observe(self, name, status):
         if status != "request_failed":
-            self.state.pop(name, None)
+            self.failures.pop(name, None)
+            self.until.pop(name, None)
             return
-        count, until = self.state.get(name, (0, 0))
-        count = 1 if until else count + 1
-        self.state[name] = (count, monotonic() + 20 if count >= 3 else 0)
+        now = monotonic()
+        recent = [t for t in self.failures.get(name, ()) if now - t < 60]
+        recent.append(now)
+        if len(recent) >= 3:
+            self.until[name] = now + 20
+            self.failures.pop(name, None)
+        else:
+            self.failures[name] = recent
+
 
 QUEUE_SECONDS = 15.0
 READ_SECONDS = 45.0

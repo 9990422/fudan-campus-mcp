@@ -87,6 +87,7 @@ class RoundFourTests(unittest.IsolatedAsyncioTestCase):
                 await self.server.call_tool(name,dict(args,refresh=True))
                 self.assertEqual(fetch.await_count,2)
                 browser.save_routes(self.root,{"jwgl":browser.JWGL,"updated":name})
+                self.assertEqual(public_cache.count(self.root),0)
                 await self.server.call_tool(name,args)
                 self.assertEqual(fetch.await_count,3)
 

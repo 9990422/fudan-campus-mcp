@@ -10,29 +10,42 @@ from time import time
 NAMES = {"fudan_jw_notices", "fudan_school_notices"}
 ACADEMIC = {"fudan_jw_semesters": 21600, "fudan_jw_teaching_week": 1800,
             "fudan_jw_lessons": 300, "fudan_jw_syllabus": 3600}
-SHARED = NAMES | set(ACADEMIC) | {"fudan_library_occupancy"}
+PUBLIC = {**dict.fromkeys(NAMES, 90), "fudan_library_occupancy": 10}
+TTL = {**PUBLIC, **ACADEMIC}
+REFRESHABLE = NAMES | set(ACADEMIC)
 DATABASE = "public-notices-v1.sqlite3"
 MAX_BYTES = 32768
 MAX_KEYS = 24
 MAX_DATABASE_BYTES = 1536 * 1024
 
 
-def exchange(root, key, text=None, ttl=0, *, invalidate=False):
+def academic_scope(root):
+    """Only share catalog entries for the same profile, route and Shanghai date."""
+    try:
+        route = (root / "routes.json").stat()
+        profile = (root / "chromium").stat()
+    except OSError:
+        return None
+    stamp = (route.st_ino, route.st_mtime_ns, profile.st_dev, profile.st_ino,
+             datetime.now(parsers.TZ).date())
+    return hashlib.sha256(repr(stamp).encode()).hexdigest()
+
+
+def scope_for(root, name):
+    return academic_scope(root) if name in ACADEMIC else "public"
+
+
+def exchange(root, key, text=None, ttl=0, *, invalidate=False, scope=None):
     name, args = key
-    if name not in SHARED or not root.is_dir():
+    if name not in TTL or not root.is_dir():
+        return
+    current = scope_for(root, name)
+    if not current or (scope is not None and current != scope):
         return
     path = root / DATABASE
-    if name in ACADEMIC:
-        try:
-            route = (root / "routes.json").stat()
-            profile = (root / "chromium").stat()
-        except OSError:
-            return
-        args += str((route.st_ino, route.st_mtime_ns, profile.st_dev, profile.st_ino,
-                     datetime.now(parsers.TZ).date()))
-    digest = hashlib.sha256((name + args).encode()).hexdigest()
+    digest = current + ":" + hashlib.sha256((name + args).encode()).hexdigest()
     now = time()
-    if invalidate:
+    if invalidate or (text is not None and len(text.encode()) > MAX_BYTES):
         if path.is_file():
             with closing(sqlite3.connect(path, timeout=.05)) as db, db:
                 db.execute("DELETE FROM cache WHERE digest=?", (digest,))
@@ -46,8 +59,6 @@ def exchange(root, key, text=None, ttl=0, *, invalidate=False):
                     data = json.loads(row[0])
                     if isinstance(data, dict) and data.get("status")=="ok" and data.get("fetched_at"):
                         return row[0], data
-        return
-    if len(text.encode()) > MAX_BYTES:
         return
     with closing(sqlite3.connect(path, timeout=.05)) as db, db:
         page_size = db.execute("PRAGMA page_size").fetchone()[0]
@@ -70,4 +81,6 @@ def count(root):
     if not path.is_file():
         return 0
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.05)) as db:
-        return db.execute("SELECT count(*) FROM cache WHERE expires>?", (time(),)).fetchone()[0]
+        return db.execute("""SELECT count(*) FROM cache WHERE expires>?
+                          AND (digest LIKE 'public:%' OR digest LIKE ?)""",
+                          (time(), (academic_scope(root) or "-") + ":%")).fetchone()[0]

@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from fdu_mcp import __main__ as entry, browser, elearning, notices, parsers, performance, public_cache
+from fdu_mcp import __main__ as entry, runtime, browser, elearning, notices, parsers, performance, public_cache
 
 
 class PerformanceTests(unittest.IsolatedAsyncioTestCase):
@@ -56,6 +56,64 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
             await self.server.call_tool(self.name, {"refresh":True})
             await self.server.call_tool(self.name, {})
             self.assertEqual(upstream.await_count, 3)
+
+    async def test_failure_keeps_old_cache_without_extending_it(self):
+        failed = notices.Result(status="request_failed",message="timeout")
+        with patch.object(notices,"query",side_effect=[self.notice,failed,self.notice]) as fetch, \
+                patch.object(public_cache,"time",return_value=100) as clock:
+            original = await self.server.call_tool(self.name,{})
+            clock.return_value = 150
+            _, error = await self.server.call_tool(self.name,{"refresh":True})
+            self.assertEqual(error["status"],"request_failed")
+            with patch.object(public_cache,"key_slot",side_effect=AssertionError):
+                self.assertEqual(original, await self.server.call_tool(self.name,{}))
+            self.assertEqual((await self.server.health(None)).cached,1)
+            clock.return_value = 191
+            self.assertEqual((await self.server.health(None,7)).cached,0)
+            await self.server.call_tool(self.name,{})
+            self.assertEqual(fetch.await_count,3)
+
+    async def test_cancelled_refresh_does_not_block_valid_reads(self):
+        ready = asyncio.Event()
+        async def stalled(*args):
+            ready.set()
+            await asyncio.Event().wait()
+        with patch.object(notices,"query",return_value=self.notice):
+            before = await self.server.call_tool(self.name,{})
+        with patch.object(notices,"query",side_effect=stalled):
+            task = asyncio.create_task(self.server.call_tool(self.name,{"refresh":True}))
+            try:
+                await asyncio.wait_for(ready.wait(),2)
+                self.assertEqual(before, await asyncio.wait_for(self.server.call_tool(self.name,{}),1))
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertEqual(before,await self.server.call_tool(self.name,{}))
+
+    async def test_oversized_refresh_invalidates(self):
+        large = self.notice.model_copy(update={"message":"超"*12000})
+        with patch.object(notices,"query",side_effect=[self.notice,large]):
+            await self.server.call_tool(self.name,{})
+            await self.server.call_tool(self.name,{"refresh":True})
+        self.assertEqual(public_cache.count(self.root),0)
+
+    def test_rolling_failures(self):
+        b = runtime.Backoff()
+        with patch.object(runtime,"monotonic") as now:
+            for n in [0,3600,7000,7059,7060]:
+                now.return_value = n
+                b.observe("a","request_failed")
+                self.assertFalse(b.blocked("a"))
+            now.return_value = 7061
+            b.observe("a","request_failed")
+            self.assertTrue(b.blocked("a"))
+            self.assertFalse(b.blocked("b"))
+            now.return_value += 20
+            self.assertFalse(b.blocked("a"))
+            for status in ("request_failed","request_failed","ok","request_failed","login_required","request_failed"):
+                b.observe("a",status)
+                self.assertFalse(b.blocked("a"))
 
     async def test_no_private_or_expired_cache(self):
         key = (self.name, "{}")
