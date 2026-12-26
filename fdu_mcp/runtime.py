@@ -1,6 +1,6 @@
 """On-demand resource controls. No worker, timer or host-wide process operations."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 import os
 from pathlib import Path
@@ -81,3 +81,38 @@ class Backoff:
         count, until = self.state.get(name, (0, 0))
         count = 1 if until else count + 1
         self.state[name] = (count, monotonic() + 20 if count >= 3 else 0)
+
+QUEUE_SECONDS = 15.0
+READ_SECONDS = 45.0
+READ_LONG_SECONDS = 75.0
+_queue = ContextVar("mcp_queue", default=None)
+
+
+class WaitBudget:
+    def __init__(self):
+        self.remaining = QUEUE_SECONDS
+
+    @asynccontextmanager
+    async def wait(self):
+        start = monotonic()
+        if self.remaining <= 0:
+            raise TimeoutError
+        try:
+            async with asyncio.timeout(self.remaining):
+                yield
+        finally:
+            self.remaining -= monotonic() - start
+
+
+@contextmanager
+def request_budget():
+    token = _queue.set(WaitBudget())
+    try:
+        yield
+    finally:
+        _queue.reset(token)
+
+
+def wait_budget():
+    budget = _queue.get()
+    return budget.wait() if budget else asyncio.timeout(QUEUE_SECONDS)

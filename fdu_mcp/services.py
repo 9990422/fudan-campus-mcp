@@ -21,6 +21,7 @@ QUERY_LOCK = asyncio.Lock()
 _JWGL_HOST = urlsplit(b.JWGL).hostname
 _JWGL_COOKIE_DOMAINS = {_JWGL_HOST, "fudan.edu.cn"}
 _JWGL_SESSION_TTL = 15 * 60
+_JWGL_MAX_AGE = 60 * 60
 
 
 class BrowserNeeded(Exception):
@@ -33,6 +34,8 @@ class _JwglSession:
     deadline: float
     cookies: list[dict] = field(default_factory=list, repr=False)
     http_cookies: list[Cookie] | None = field(default=None, repr=False)
+
+    hard_deadline: float = field(default_factory=lambda: monotonic() + _JWGL_MAX_AGE)
 
     def for_browser(self):
         if self.http_cookies is not None:
@@ -107,14 +110,17 @@ def _restore_direct(root, key):
         if path.is_symlink() or path.stat().st_mode & 0o077:
             return None
         saved = json.loads(path.read_text(encoding="utf-8"))
-        remaining = saved["until"] - time()
-        if not 0 < remaining <= _JWGL_SESSION_TTL:
+        now = time()
+        remaining = saved["until"] - now
+        hard = saved.get("hard_until", saved["until"]) - now
+        if not (0 < remaining <= _JWGL_SESSION_TTL and 0 < hard <= _JWGL_MAX_AGE):
             path.unlink(missing_ok=True)
             return None
         if saved["profile"] == list(key[1:]):
             cookies = _jwgl_cookies(saved["cookies"])
             if cookies and all(c["domain"].lower() == _JWGL_HOST for c in cookies):
-                return _JwglSession(key, monotonic() + remaining, cookies)
+                return _JwglSession(key, monotonic() + min(remaining, hard), cookies,
+                                    hard_deadline=monotonic() + hard)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return None
@@ -126,10 +132,19 @@ def _remember_direct(root, snapshot):
     from .forum_vpn import save_private_json
     with suppress(OSError, ValueError, TypeError, KeyError):
         cookies = [c for c in snapshot.for_browser() if c["domain"].lower() == _JWGL_HOST]
-        if cookies:
-            save_private_json(root / "jwgl-direct.json", {
-                "profile": list(snapshot.key[1:]), "cookies": cookies,
-                "until": time() + max(0, snapshot.deadline - monotonic())})
+        path = root / "jwgl-direct.json"
+        if not cookies:
+            path.unlink(missing_ok=True)
+            return
+        now, clock = time(), monotonic()
+        hard = now + min(_JWGL_MAX_AGE, snapshot.hard_deadline - clock)
+        expires = [c["expires"] for c in cookies if c["expires"] != -1]
+        until = min(now + min(_JWGL_SESSION_TTL, snapshot.deadline - clock), hard, *expires)
+        if until <= now:
+            path.unlink(missing_ok=True)
+            return
+        save_private_json(path, {"profile": list(snapshot.key[1:]), "cookies": cookies,
+                                 "until": until, "hard_until": hard})
 
 
 async def read_with_jwgl_session(root, request, reader):
@@ -150,8 +165,13 @@ async def read_with_jwgl_session(root, request, reader):
         else:
             if result is not None:
                 _jwgl_session = snapshot
-                if result.status in {"ok", "empty"} and prior != snapshot.for_browser():
-                    _remember_direct(root, snapshot)
+                if result.status in {"ok", "empty"}:
+                    # Only a live, validated response renews the idle lease.
+                    now = monotonic()
+                    renewal = min(now + _JWGL_SESSION_TTL, snapshot.hard_deadline)
+                    if prior != snapshot.for_browser() or renewal - snapshot.deadline >= 60:
+                        snapshot.deadline = renewal
+                        _remember_direct(root, snapshot)
                 return result
             if root:
                 with suppress(OSError):

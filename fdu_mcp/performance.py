@@ -13,6 +13,7 @@ from . import parsers
 
 JOURNAL = "performance-v2.sqlite3"
 MAX_EVENTS = 2000
+MAX_JOURNAL_BYTES = 1024 * 1024
 
 
 @dataclass
@@ -47,13 +48,14 @@ def record(root, event):
     if not root.is_dir():
         return
     with closing(sqlite3.connect(root / JOURNAL, timeout=.1)) as db, db:
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        db.execute(f"PRAGMA max_page_count={MAX_JOURNAL_BYTES // page_size}")
         db.execute("""CREATE TABLE IF NOT EXISTS calls(
             id INTEGER PRIMARY KEY, tool TEXT, at TEXT, status TEXT, ms INTEGER,
             queue INTEGER, bytes INTEGER, mode TEXT, launches INTEGER,
             requests INTEGER, network INTEGER, login INTEGER)""")
+        db.execute("DELETE FROM calls WHERE id <= (SELECT max(id) FROM calls) - ? + 1", (MAX_EVENTS,))
         row_id = db.execute("INSERT INTO calls VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?)", event).lastrowid
-        if row_id > MAX_EVENTS:
-            db.execute("DELETE FROM calls WHERE id <= ?", (row_id - MAX_EVENTS,))
         if row_id % 64 == 1:
             db.execute("DELETE FROM calls WHERE at < ?", (cutoff(30),))
 

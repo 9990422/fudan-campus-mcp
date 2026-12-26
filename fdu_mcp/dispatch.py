@@ -64,11 +64,45 @@ def metrics(days=None):
     return performance.history(browser.state_dir(), days)
 
 
+def wire_schema(schema):
+    """Drop generated presentation labels only, including in nested definitions."""
+    if not isinstance(schema, dict):
+        return schema
+    out = {}
+    for key, item in schema.items():
+        if key == "title" and isinstance(item, str):
+            continue
+        if key in ("properties", "$defs", "patternProperties", "dependentSchemas"):
+            out[key] = {k: wire_schema(v) for k, v in item.items()}
+        elif key in ("oneOf", "allOf", "anyOf", "prefixItems"):
+            out[key] = [wire_schema(v) for v in item]
+        elif key in ("items", "additionalProperties", "not", "if", "then", "else", "contains"):
+            out[key] = wire_schema(item)
+        else:
+            out[key] = item
+    return out
+
+
 class CampusMCP(FastMCP):
+    async def list_tools(self):
+        if getattr(self, "_published", None) is not None:
+            return list(self._published)
+        return await super().list_tools()
+
     async def prepare(self, *, serving=False):
+        from .schema import finish_registration
+        finish_registration()
         self._serving = serving
         # Called after module and read-only filtering, once per stdio event loop.
-        self._catalog = {tool.name: tool for tool in await self.list_tools()}
+        self._published = None
+        tools = await super().list_tools()
+        if serving:
+            self._published = tuple(t.model_copy(update={
+                "inputSchema": wire_schema(t.inputSchema),
+                "outputSchema": wire_schema(t.outputSchema),
+            }) for t in tools)
+            tools = self._published
+        self._catalog = {tool.name: tool for tool in tools}
         self._profile = asyncio.Lock()
         self._public = asyncio.Semaphore(2)
         self._pending = {}
@@ -105,7 +139,7 @@ class CampusMCP(FastMCP):
                     exclusive = True
 
             try:
-                async with asyncio.timeout(15):
+                async with runtime.wait_budget():
                     if managed:
                         browser.private_dir(root)
                     if gate is self._profile:
@@ -200,7 +234,7 @@ class CampusMCP(FastMCP):
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
-        return Health(status="ok", version="0.2.2", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status="ok", version="0.2.3", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=sum(t>monotonic() for t,_ in self._recent.values()),
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)
@@ -221,13 +255,38 @@ class CampusMCP(FastMCP):
             finally:
                 self._generation += 1
 
+        if name.startswith("fudan_venue_") or name == "fudan_system_status":
+            return await self._read(name, arguments, tool)
+        start = monotonic()
+        seconds = runtime.READ_LONG_SECONDS if name in {
+            "fudan_elearning_read_file", "fudan_academic_overview"
+        } else runtime.READ_SECONDS
+        with runtime.request_budget():
+            deadline = asyncio.timeout(seconds)
+            try:
+                async with deadline:
+                    return await self._read(name, arguments, tool)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                await self.record(name, start, start, "read_timeout")
+                raise ToolError(f"查询超过总时限 {seconds:g} 秒，已停止。可缩小查询范围。") from None
+
+    async def _read(self, name, arguments, tool):
         refresh = False
         if name in public_cache.NAMES | set(public_cache.ACADEMIC) and arguments:
             arguments = arguments.copy()
             refresh = arguments.pop("refresh", False)
             if type(refresh) is not bool:
                 raise ToolError("refresh 必须为布尔值。")
-        key = (name, json.dumps(arguments or {}, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+        fields = tool.inputSchema["properties"]
+        canonical = arguments or {}
+        if name in public_cache.SHARED:
+            # Match explicit defaults and omitted arguments; never conflate True and 1.
+            canonical = {k:v for k,v in canonical.items()
+                         if "default" not in fields[k] or type(v) is not type(fields[k]["default"])
+                         or v != fields[k]["default"]}
+        key = (name, json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
         cached = self._recent.get(key)
         if cached and not refresh:
             if monotonic() < cached[0]:
@@ -238,7 +297,12 @@ class CampusMCP(FastMCP):
         flight = (self._generation, key, refresh)
         if flight in self._pending:
             t = monotonic()
-            joined = await asyncio.shield(self._pending[flight])
+            try:
+                async with runtime.wait_budget():
+                    joined = await asyncio.shield(self._pending[flight])
+            except TimeoutError:
+                await self.record(name, t, monotonic(), "queue_timeout", mode="queue")
+                raise ToolError("相同查询仍未结束，本次未另发请求。") from None
             if isinstance(joined, tuple):
                 await self.record(name, t, monotonic(), joined[1].get("status"),
                                   len(joined[0][0].text.encode()), "joined")
@@ -253,7 +317,7 @@ class CampusMCP(FastMCP):
                 if shared:
                     browser.private_dir(browser.state_dir())
                     try:
-                        async with asyncio.timeout(15):
+                        async with runtime.wait_budget():
                             await leases.enter_async_context(public_cache.key_slot(browser.state_dir(), key))
                     except TimeoutError:
                         await self.record(name, queued_at, monotonic(), "queue_timeout", mode="queue")
@@ -286,7 +350,9 @@ class CampusMCP(FastMCP):
             future.set_result(result)
             return result
         except asyncio.CancelledError:
-            future.cancel()
+            if not future.done():
+                future.set_exception(ToolError("原查询已中止，本次未另发请求。"))
+                future.exception()
             raise
         except Exception as exc:
             future.set_exception(exc)

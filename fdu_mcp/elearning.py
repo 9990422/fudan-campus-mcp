@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
+from .schema import SharedResult
 
 from . import browser, credentials, http_session, live, runtime
 from .forum_vpn import save_private_json
@@ -73,7 +74,7 @@ class FilePage(BaseModel):
     truncated: bool = False
 
 
-class Result(BaseModel):
+class Result(SharedResult):
     status: Status | Literal["partial"]
     message: str
     source: str = "复旦 eLearning"
@@ -688,7 +689,7 @@ async def query(operation):
                     finally:
                         await client.dispose()
                 # Authentication and cookie writes must re-enter the exclusive lane.
-                async with asyncio.timeout(15):
+                async with runtime.wait_budget():
                     await gate()
             with browser.profile_lock() as root:
                 path = root / SESSION_FILE

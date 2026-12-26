@@ -179,8 +179,8 @@ async def fudan_jw_semesters(refresh: StrictBool = False) -> academic.Result:
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_jw_lessons(keyword: ForumKeyword, semester_id: Semester | None = None,
-                           page: CatalogPage = 1, size: CatalogSize = 20) -> academic.Result:
-    """按课程中文名查询本科开课，返回教学班 ID、教师、学分、开课院系及排课说明。"""
+                           page: CatalogPage = 1, size: CatalogSize = 20, refresh: StrictBool = False) -> academic.Result:
+    """按中文名查开课、教学班 ID、教师及排课，refresh 可刷新 5 分钟缓存。"""
     if not keyword.strip():
         return academic.Result(status="invalid_input", message="请提供课程名称。")
     return await academic.query(live.AcademicQuery(
@@ -189,8 +189,8 @@ async def fudan_jw_lessons(keyword: ForumKeyword, semester_id: Semester | None =
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_jw_syllabus(lesson_id: CanvasCourse) -> academic.Result:
-    """用开课查询返回的教学班 ID 读取教学大纲。正文是学校页面内容。"""
+async def fudan_jw_syllabus(lesson_id: CanvasCourse, refresh: StrictBool = False) -> academic.Result:
+    """用教学班 ID 查学校教学大纲，refresh 可刷新 1 小时缓存。"""
     return await academic.query(live.AcademicQuery(source="academic", operation="syllabus", lesson_id=lesson_id))
 
 

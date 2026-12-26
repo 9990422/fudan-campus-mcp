@@ -8,11 +8,13 @@ import sqlite3
 from time import time
 
 NAMES = {"fudan_jw_notices", "fudan_school_notices"}
-ACADEMIC = {"fudan_jw_semesters": 21600, "fudan_jw_teaching_week": 1800}
+ACADEMIC = {"fudan_jw_semesters": 21600, "fudan_jw_teaching_week": 1800,
+            "fudan_jw_lessons": 300, "fudan_jw_syllabus": 3600}
 SHARED = NAMES | set(ACADEMIC) | {"fudan_library_occupancy"}
 DATABASE = "public-notices-v1.sqlite3"
 MAX_BYTES = 32768
 MAX_KEYS = 24
+MAX_DATABASE_BYTES = 1536 * 1024
 
 
 def exchange(root, key, text=None, ttl=0, *, invalidate=False):
@@ -48,12 +50,13 @@ def exchange(root, key, text=None, ttl=0, *, invalidate=False):
     if len(text.encode()) > MAX_BYTES:
         return
     with closing(sqlite3.connect(path, timeout=.05)) as db, db:
-        db.execute("PRAGMA max_page_count=384")
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        db.execute(f"PRAGMA max_page_count={MAX_DATABASE_BYTES // page_size}")
         db.execute("CREATE TABLE IF NOT EXISTS cache(digest TEXT PRIMARY KEY, expires REAL, body TEXT)")
-        db.execute("DELETE FROM cache WHERE expires<=?", (now,))
-        db.execute("INSERT OR REPLACE INTO cache VALUES(?,?,?)",(digest, now+ttl, text))
+        db.execute("DELETE FROM cache WHERE expires<=? OR digest=?", (now, digest))
         db.execute("DELETE FROM cache WHERE rowid IN (SELECT rowid FROM cache ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
-                   (MAX_KEYS,))
+                   (MAX_KEYS - 1,))
+        db.execute("INSERT INTO cache VALUES(?,?,?)", (digest, now+ttl, text))
 
 
 def key_slot(root, key):
