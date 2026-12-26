@@ -27,7 +27,7 @@ import httpx
 from bs4 import BeautifulSoup
 from playwright.async_api import Error as BrowserError, async_playwright
 
-from . import credentials
+from . import credentials, runtime
 from .parsers import SourceError
 
 JWGL = "https://fdjwgl.fudan.edu.cn"
@@ -120,6 +120,7 @@ def save_routes(root: Path, routes: dict) -> None:
 
 
 def clear_browser(root: Path) -> None:
+    (root / "jwgl-direct.json").unlink(missing_ok=True)
     (root / "venue-session.json").unlink(missing_ok=True)
     (root / "canteen-session.json").unlink(missing_ok=True)
     profile = root / "chromium"
@@ -239,12 +240,14 @@ class _IdleBrowserPool:
         self.key = None
         self.context = None
         self.playwright_cm = None
-        if context is not None:
-            with suppress(Exception):
-                await context.close()
-        if pcm is not None:
-            with suppress(Exception):
-                await pcm.__aexit__(None, None, None)
+        try:
+            if context is not None:
+                await _close_context(context)
+        finally:
+            if pcm is not None:
+                with suppress(Exception):
+                    async with asyncio.timeout(6):
+                        await pcm.__aexit__(None, None, None)
 
     def schedule_reclaim(self):
         self._cancel_timer()
@@ -264,6 +267,12 @@ class _IdleBrowserPool:
 
 
 _idle_pool: _IdleBrowserPool | None = None
+
+
+async def _close_context(context):
+    with suppress(Exception):
+        async with asyncio.timeout(5):
+            await context.close()
 
 
 @asynccontextmanager
@@ -340,8 +349,11 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
         key = (str(root), profile_stat.st_dev, profile_stat.st_ino, tuple(extra_args), user_agent)
         async with pool.lock:
             pool._cancel_timer()
-            if pool.key != key or pool.context is None:
+            disconnected = (pool.context is not None and getattr(pool.context, "browser", None)
+                            and not pool.context.browser.is_connected())
+            if pool.key != key or pool.context is None or disconnected:
                 await pool.close_current()
+                runtime.allow_launch()
                 profile = prepare_browser(root)
                 pcm = async_playwright()
                 playwright = await pcm.__aenter__()
@@ -351,22 +363,23 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
                         stats.launches += 1
                     context = await playwright.chromium.launch_persistent_context(**kwargs)
                     await _prepare_context(context, root, manual=False)
-                except Exception:
+                except BaseException:
                     with suppress(Exception):
-                        await pcm.__aexit__(None, None, None)
+                        async with asyncio.timeout(6):
+                            await pcm.__aexit__(None, None, None)
                     raise
                 pool.key, pool.playwright_cm, pool.context = key, pcm, context
             failed = False
             try:
                 yield pool.context
-            except Exception:
+            except BaseException:
                 failed = True
                 raise
             finally:
                 if sys.platform == "win32" and pool.context is not None:
                     with suppress(BrowserError, OSError, ValueError):
                         _save_win_cookies(root, await pool.context.cookies())
-                if failed:
+                if failed or (runtime.managed.get() and runtime.low()):
                     await pool.close_current()
                 else:
                     pool.schedule_reclaim()
@@ -374,6 +387,7 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
 
     # A pooled context owns the same persistent profile even when idle.
     await discard_pooled_browser()
+    runtime.allow_launch()
     profile = prepare_browser(root)
     async with async_playwright() as playwright:
         kwargs = _launch_options(profile, manual=manual, extra_args=extra_args, user_agent=user_agent)
@@ -387,7 +401,7 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
             if sys.platform == "win32":
                 with suppress(BrowserError, OSError, ValueError):
                     _save_win_cookies(root, await context.cookies())
-            await context.close()
+            await _close_context(context)
 
 
 def login_required() -> SourceError:
@@ -521,7 +535,9 @@ async def get_body(context, url: str, referer: str, *, xhr: bool = False) -> str
         if https_parts(url).hostname != urlsplit(JWGL).hostname:
             raise SourceError("invalid_input", "教务 HTTP 会话只允许访问官方教务域名。")
         try:
-            response = await context.request.get(url, timeout=12, follow_redirects=False, headers=headers)
+            from .performance import measure
+            with measure():
+                response = await context.request.get(url, timeout=12, follow_redirects=False, headers=headers)
         except httpx.HTTPError:
             raise SourceError("request_failed", "教务接口连接失败或超时。") from None
         _check_body_response(url, str(response.url), response.status_code, response.headers)

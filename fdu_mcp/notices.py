@@ -7,6 +7,7 @@ from datetime import date as CalendarDate, datetime
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+from . import http_session
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
@@ -148,7 +149,7 @@ def article_login_required():
 
 
 async def public_article(url):
-    async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+    async with http_session.direct_client(scope="notices", timeout=8, follow_redirects=False) as client:
         for _ in range(3):
             from .performance import measure
             with measure():
@@ -249,7 +250,7 @@ async def query(keyword=None, since=None, limit=10, pages=2):
     visited = set()
     matched = {}
     try:
-        async with asyncio.timeout(25), httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+        async with asyncio.timeout(25), http_session.direct_client(scope="notices", timeout=8, follow_redirects=False) as client:
             for _ in range(pages):
                 if url is None:
                     break

@@ -4,6 +4,7 @@ from datetime import date, datetime
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+from . import http_session
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
@@ -332,7 +333,7 @@ async def query_list(source: str | None = None, keyword: str | None = None, limi
             sources=list(SOURCES),
         )
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+        async with http_session.direct_client(scope="schools", timeout=15.0) as client:
             resp = await _fetch_notice(client, matched.url)
         if not resp.is_success:
             return ListResult(
@@ -378,7 +379,7 @@ async def query_detail(url: str) -> DetailResult:
             if article.attachments else None,
         )
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+        async with http_session.direct_client(scope="schools", timeout=15.0) as client:
             resp = await _fetch_notice(client, cleaned)
         if not resp.is_success:
             return DetailResult(status="request_failed", message=f"通知页面返回 HTTP {resp.status_code}。")

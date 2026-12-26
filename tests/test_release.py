@@ -54,7 +54,7 @@ class ReleaseTest(unittest.IsolatedAsyncioTestCase):
             results = await asyncio.gather(*(call() for _ in range(8)))
             self.assertEqual(await call(), results[0])
             upstream.assert_awaited_once()
-            self.assertEqual(dispatch.metrics()[name]["mode"], "cache")
+            self.assertEqual(dispatch.metrics()[name]["mode"], "shared_cache")
             self.assertNotIn(b"private-", (self.root / dispatch.performance.JOURNAL).read_bytes())
             await entry.server.health("library")
             self.assertEqual(upstream.await_count, 2)

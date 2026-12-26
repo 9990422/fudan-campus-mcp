@@ -14,7 +14,7 @@ import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
-from . import browser, credentials, http_session, live
+from . import browser, credentials, http_session, live, runtime
 from .forum_vpn import save_private_json
 from .parsers import SourceError, SourceReport, Status, TZ, changed
 
@@ -655,8 +655,46 @@ async def query(operation):
             active = await live.relay(browser.state_dir(), operation, Result)
             if active is not None:
                 return active
+            # Read an existing snapshot without holding Chromium's exclusive profile lock.
+            # Never publish rotated credentials or a response after a concurrent profile change.
+            gate = runtime.elearning_fast.get()
+            if gate is not None:
+                root = browser.state_dir()
+                path = root / SESSION_FILE
+                original = None
+                try:
+                    original = path.read_bytes()
+                    snapshot = json.loads(original)
+                    cookies = canvas_cookies(snapshot["cookies"])
+                except (OSError, ValueError, TypeError, KeyError):
+                    cookies = []
+                if cookies:
+                    client = await http_session.new_context(
+                        storage_state={"cookies": cookies, "origins": []}, scope=("elearning", root))
+                    try:
+                        result = await read(client, operation)
+                        if not path.exists() or path.read_bytes() != original:
+                            return Result(status="login_required", message="会话已更换，请重新查询。")
+                        updated = canvas_cookies((await client.storage_state())["cookies"])
+                        if updated and updated != cookies:
+                            with suppress(browser.ProfileBusy):
+                                with browser.profile_lock():
+                                    if path.exists() and path.read_bytes() == original:
+                                        save_private_json(path, {"cookies": updated, "origins": []})
+                        return result
+                    except SourceError as error:
+                        if error.status != "login_required":
+                            raise
+                    finally:
+                        await client.dispose()
+                # Authentication and cookie writes must re-enter the exclusive lane.
+                async with asyncio.timeout(15):
+                    await gate()
             with browser.profile_lock() as root:
                 path = root / SESSION_FILE
+                if gate is not None and original is not None and path.exists() and path.read_bytes() == original:
+                    # The read-only attempt already established this exact snapshot is unusable.
+                    path.unlink(missing_ok=True)
                 if path.exists():
                     try:
                         snapshot = json.loads(path.read_text(encoding="utf-8"))

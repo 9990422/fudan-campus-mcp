@@ -1,13 +1,15 @@
-"""Short-lived public notices only. Never store request arguments."""
-import asyncio
-from contextlib import asynccontextmanager, closing
+"""Bounded list cache. No grades, personal schedules, coursework or raw keys."""
+from contextlib import closing
 import hashlib
 import json
-import os
+from datetime import datetime
+from . import parsers, runtime
 import sqlite3
 from time import time
 
 NAMES = {"fudan_jw_notices", "fudan_school_notices"}
+ACADEMIC = {"fudan_jw_semesters": 21600, "fudan_jw_teaching_week": 1800}
+SHARED = NAMES | set(ACADEMIC) | {"fudan_library_occupancy"}
 DATABASE = "public-notices-v1.sqlite3"
 MAX_BYTES = 32768
 MAX_KEYS = 24
@@ -15,9 +17,17 @@ MAX_KEYS = 24
 
 def exchange(root, key, text=None, ttl=0, *, invalidate=False):
     name, args = key
-    if name not in NAMES or not root.is_dir():
+    if name not in SHARED or not root.is_dir():
         return
     path = root / DATABASE
+    if name in ACADEMIC:
+        try:
+            route = (root / "routes.json").stat()
+            profile = (root / "chromium").stat()
+        except OSError:
+            return
+        args += str((route.st_ino, route.st_mtime_ns, profile.st_dev, profile.st_ino,
+                     datetime.now(parsers.TZ).date()))
     digest = hashlib.sha256((name + args).encode()).hexdigest()
     now = time()
     if invalidate:
@@ -46,36 +56,15 @@ def exchange(root, key, text=None, ttl=0, *, invalidate=False):
                    (MAX_KEYS,))
 
 
-@asynccontextmanager
-async def notice_slot(root):
-    """Bound public network work across Linux stdio processes. No daemon or polling at idle."""
-    if os.name != "posix" or not root.is_dir():
-        yield
-        return
-    import fcntl
-    guard = None
-    try:
-        while guard is None:
-            for index in range(2):
-                try:
-                    candidate = (root / f"notice-{index}.lock").open("a+b")
-                except OSError:
-                    yield
-                    return
-                try:
-                    fcntl.flock(candidate, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    candidate.close()
-                except OSError:
-                    candidate.close()
-                    yield
-                    return
-                else:
-                    guard = candidate
-                    break
-            if guard is None:
-                await asyncio.sleep(.1)
-        yield
-    finally:
-        if guard is not None:
-            guard.close()
+def key_slot(root, key):
+    # A bounded number of stripes avoids leaving one file per query.
+    stripe = hashlib.sha256(repr(key).encode()).digest()[0] % 16
+    return runtime.slot(root, f"list-{stripe}")
+
+
+def count(root):
+    path = root / DATABASE
+    if not path.is_file():
+        return 0
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.05)) as db:
+        return db.execute("SELECT count(*) FROM cache WHERE expires>?", (time(),)).fetchone()[0]

@@ -150,7 +150,7 @@ async def fudan_academic_overview(
     view: Literal["agenda", "todo", "assignments"] = "agenda",
     course_keyword: ForumKeyword | None = None,
 ) -> overview.Result:
-    """按北京时间查日程。agenda 默认今天；todo 默认本周待交、待核对作业与考试；assignments 仅查有截止日期的作业（含已交），跳过教务。支持明天、下周、未来 7 天和课程名/代码。overdue 只看近 30 天逾期未交或待核对项。用 course_id 和 assignment_id 继续查详情。"""
+    """查 DDL 优先 assignments（含已交，仅有截止日期的作业，不查教务）。todo 查本周待办及考试，agenda 默认今天。overdue 查近 30 天逾期。支持课程名/代码，返回详情所需 ID。"""
     result = await overview.query(live.OverviewQuery(
         source="overview", window=window or ("today" if view == "agenda" else "week"),
         assignments_only=view == "assignments", course_keyword=course_keyword,
@@ -172,8 +172,8 @@ async def fudan_academic_overview(
 
 
 @server.tool(annotations=READ_ONLY)
-async def fudan_jw_semesters() -> academic.Result:
-    """查本科教务学期、学期 ID、首个教学周周一和当前学期。"""
+async def fudan_jw_semesters(refresh: StrictBool = False) -> academic.Result:
+    """查学期 ID、教学起始日及当前学期。缓存 6 小时，refresh 可刷新。"""
     return await academic.query(live.AcademicQuery(source="academic", operation="semesters"))
 
 
@@ -208,9 +208,9 @@ async def fudan_jw_notices(
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_jw_teaching_week(
-    day: ClassroomDay | None = None, semester_id: Semester | None = None,
+    day: ClassroomDay | None = None, semester_id: Semester | None = None, refresh: StrictBool = False,
 ) -> academic.Result:
-    """按北京时间的日期查询对应本科教学周及周一至周日范围，默认今天。日期超出已知学期范围时说明限制。"""
+    """查指定日期的教学周，默认北京时间今天。缓存 30 分钟，refresh 可刷新。"""
     return await academic.query(live.AcademicQuery(
         source="academic", operation="week", day=day, semester_id=semester_id,
     ))
@@ -218,7 +218,7 @@ async def fudan_jw_teaching_week(
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_elearning_courses(keyword: ForumKeyword | None = None) -> elearning.Result:
-    """按课程名或代码筛选当前 eLearning 课程和 course_id。省略关键词列出全部。"""
+    """列出当前课程 ID，可按名称或代码筛选。查 DDL 直接用 academic_overview。"""
     result = await elearning.query(live.ElearningQuery(source="elearning", operation="courses"))
     if keyword and result.items:
         result.items = [row for row in result.items if overview.matches_course(keyword, row.title, row.course_code)]
@@ -233,8 +233,9 @@ async def fudan_elearning_course_updates(
     kind: Literal["all", "assignments", "announcements"] = "all",
     since: ClassroomDay | None = None,
     course_name: ForumKeyword | None = None,
+    limit: Annotated[StrictInt, Field(ge=1, le=50)] | None = None,
 ) -> elearning.Result:
-    """course_id 或 course_name 二选一，已知 ID 更快。all 查近 7 天公告与作业更新，assignments 查全部作业，announcements 查公告。"""
+    """单门课用 ID 或名称。all 查近 7 天更新，assignments 查全部作业，announcements 查公告。limit 可限条数，truncated 表示未列全。"""
     if (course_id is None) == (course_name is None) or (course_name is not None and not course_name.strip()):
         return elearning.Result(status="invalid_input", message="请只提供 course_id 或非空 course_name 中的一项。")
     if since is not None:
@@ -251,9 +252,13 @@ async def fudan_elearning_course_updates(
                                     items=matches.items[:8], truncated=len(matches.items) > 8)
         course_id = matches.items[0].course_id
     operation = "updates" if kind == "all" else kind
-    return await elearning.query(live.ElearningQuery(
+    result = await elearning.query(live.ElearningQuery(
         source="elearning", operation=operation, course_id=course_id, since=since,
     ))
+    if limit and result.items and len(result.items) > limit:
+        result.items = result.items[:limit]
+        result.truncated = True
+    return result
 
 
 @server.tool(annotations=READ_ONLY)
@@ -781,6 +786,7 @@ def main():
             b.private_dir(root)
             if args.command == "forget-login":
                 credentials.keychain(root, "remove")
+                (root / "jwgl-direct.json").unlink(missing_ok=True)
                 print("已移除保存的登录资料。")
             elif args.command == "forget-otp":
                 credentials.remove_otp(root)
@@ -803,6 +809,7 @@ def main():
                 else:
                     payload = {"username": input("复旦学号：").strip(), "password": getpass.getpass("复旦密码：")}
                 credentials.store(root, **payload)
+                (root / "jwgl-direct.json").unlink(missing_ok=True)
                 if sys.platform == "win32":
                     print("已通过 Windows DPAPI 加密保存登录凭据。")
                 else:
