@@ -3,7 +3,7 @@ from contextlib import closing
 import hashlib
 import json
 from datetime import datetime
-from . import parsers, runtime
+from . import browser, parsers, runtime
 import sqlite3
 from time import time
 
@@ -22,12 +22,9 @@ MAX_DATABASE_BYTES = 1536 * 1024
 def academic_scope(root):
     """Only share catalog entries for the same profile, route and Shanghai date."""
     try:
-        route = (root / "routes.json").stat()
-        profile = (root / "chromium").stat()
+        stamp = (*browser.profile_identity(root), datetime.now(parsers.TZ).date())
     except OSError:
         return None
-    stamp = (route.st_ino, route.st_mtime_ns, profile.st_dev, profile.st_ino,
-             datetime.now(parsers.TZ).date())
     return hashlib.sha256(repr(stamp).encode()).hexdigest()
 
 

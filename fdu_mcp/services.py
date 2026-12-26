@@ -51,11 +51,9 @@ def _jwgl_session_key(root: Path):
     if not routes.get("jwgl") or b.configured_jwgl(routes) != b.JWGL:
         return None
     try:
-        route = (root / "routes.json").stat()
-        profile = (root / "chromium").stat()
+        return (root, *b.profile_identity(root))
     except FileNotFoundError:
         return None
-    return root, route.st_ino, route.st_mtime_ns, profile.st_dev, profile.st_ino
 
 
 def _jwgl_cookies(cookies):
@@ -151,25 +149,23 @@ async def read_with_jwgl_session(root, request, reader):
     """Use the query's existing profile lock for both API requests and browser fallback."""
     global _jwgl_session
     key = _jwgl_session_key(root)
-    snapshot = _jwgl_session
-    if root and sys.platform == "linux":
-        # Another stdio process may have refreshed or invalidated this profile.
-        snapshot = _restore_direct(root, key)
+    # On Linux the private, profile-bound snapshot is authoritative across processes.
+    on_disk = bool(root) and sys.platform == "linux"
+    snapshot = _restore_direct(root, key) if on_disk else _jwgl_session
     render_cookies = None
     if snapshot is not None and key == snapshot.key and monotonic() < snapshot.deadline:
-        prior = snapshot.for_browser() if root and sys.platform == "linux" else None
+        prior = snapshot.for_browser() if on_disk else None
         try:
             result = await _read_jwgl_api(snapshot, root, request, reader)
         except BrowserNeeded:
             render_cookies = snapshot.for_browser()
         else:
             if result is not None:
-                _jwgl_session = snapshot
                 if result.status in {"ok", "empty"}:
                     # Only a live, validated response renews the idle lease.
                     now = monotonic()
                     renewal = min(now + _JWGL_SESSION_TTL, snapshot.hard_deadline)
-                    if prior != snapshot.for_browser() or renewal - snapshot.deadline >= 60:
+                    if renewal - snapshot.deadline >= 60 or (on_disk and prior != snapshot.for_browser()):
                         snapshot.deadline = renewal
                         _remember_direct(root, snapshot)
                 return result
@@ -189,7 +185,8 @@ async def read_with_jwgl_session(root, request, reader):
                     render_cookies = snapshot.for_browser()
                 else:
                     if result is not None:
-                        _jwgl_session = snapshot
+                        if not on_disk:
+                            _jwgl_session = snapshot
                         if result.status in {"ok", "empty"}:
                             _remember_direct(root, snapshot)
                         return result
@@ -203,8 +200,10 @@ async def read_with_jwgl_session(root, request, reader):
             with suppress(b.BrowserError, KeyError, TypeError, ValueError):
                 cookies = _jwgl_cookies(await context.cookies())
                 if cookies:
-                    _jwgl_session = _JwglSession(key, monotonic() + _JWGL_SESSION_TTL, cookies)
-                    _remember_direct(root, _jwgl_session)
+                    snapshot = _JwglSession(key, monotonic() + _JWGL_SESSION_TTL, cookies)
+                    if not on_disk:
+                        _jwgl_session = snapshot
+                    _remember_direct(root, snapshot)
         return result
 
 

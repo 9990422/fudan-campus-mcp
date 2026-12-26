@@ -113,6 +113,13 @@ def read_routes(root: Path) -> dict:
     raise SourceError("request_failed", "浏览器入口配置无法读取，请再次手动登录并确认入口。")
 
 
+def profile_identity(root: Path):
+    """Invalidate academic state when either the profile or its routes are replaced."""
+    route = (root / "routes.json").stat()
+    profile = (root / "chromium").stat()
+    return route.st_ino, route.st_mtime_ns, profile.st_dev, profile.st_ino
+
+
 def save_routes(root: Path, routes: dict) -> None:
     temporary = root / ".routes.tmp"
     temporary.write_text(json.dumps(routes), encoding="utf-8")
