@@ -257,6 +257,7 @@ dependencies = [
     { name = "httpx" },
     { name = "mcp" },
     { name = "playwright" },
+    { name = "pydantic-core" },
 ]
 
 [package.metadata]
@@ -266,6 +267,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "mcp", specifier = ">=1.25,<2" },
     { name = "playwright", specifier = ">=1.51,<2" },
+    { name = "pydantic-core", specifier = ">=2,<3" },
 ]
 
 [[package]]

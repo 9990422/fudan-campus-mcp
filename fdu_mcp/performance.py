@@ -64,12 +64,30 @@ def cutoff(days):
     return (datetime.now(parsers.TZ) - timedelta(days=days)).isoformat(timespec="seconds")
 
 
+def _summary(db, since):
+    # Keep bursts of full event history out of the default health response.
+    rows = db.execute("""WITH totals AS (
+        SELECT tool, max(id) last_id, count(*) n, avg(ms) mean,
+            sum(CASE WHEN status IN ('ok','empty','partial','invalid_input') THEN 0 ELSE 1 END) errors,
+            max(CASE WHEN status IN ('ok','empty') AND mode NOT IN ('cache','shared_cache','joined')
+                THEN id END) good_id
+        FROM calls WHERE at>=? GROUP BY tool)
+        SELECT t.tool, t.at, t.status, t.ms, t.queue, t.bytes, t.mode, a.n, a.mean, a.errors, g.at
+        FROM totals a JOIN calls t ON t.id=a.last_id LEFT JOIN calls g ON g.id=a.good_id
+        ORDER BY t.id DESC""", (since,))
+    return {name: dict(at=at, status=status, ms=ms, queue_ms=queue, bytes=size, mode=mode,
+                       calls=n, mean_ms=round(mean), errors=errors, last_ok=good)
+            for name, at, status, ms, queue, size, mode, n, mean, errors, good in rows}
+
+
 def history(root, days=None):
     path = root / JOURNAL
     if not path.exists():
         return {}
     rows = defaultdict(list)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
+        if days is None:
+            return _summary(db, cutoff(30))
         for row in db.execute("""SELECT tool,at,status,ms,queue,bytes,mode,launches,requests,network,login
                                 FROM calls WHERE at>=? ORDER BY id DESC""", (cutoff(days or 30),)):
             rows[row[0]].append(row)

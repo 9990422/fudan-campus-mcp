@@ -6,6 +6,7 @@ from pathlib import Path
 from contextlib import AsyncExitStack, suppress
 from datetime import datetime
 from pydantic import BaseModel
+from pydantic_core import to_json
 from . import browser, parsers, performance, public_cache, runtime
 from time import monotonic
 
@@ -114,7 +115,7 @@ class CampusMCP(FastMCP):
             _, data = await super().call_tool(name, arguments)
             if data.get("diagnostics") is None:
                 data.pop("diagnostics", None)
-            return [TextContent(type="text", text=json.dumps(data, ensure_ascii=False, separators=(",", ":")))], data
+            return [TextContent(type="text", text=to_json(data).decode())], data
         root = browser.state_dir()
         managed = self._serving and not name.startswith("fudan_venue_")
         protect = managed and bool(tool.annotations and tool.annotations.readOnlyHint)
@@ -174,10 +175,10 @@ class CampusMCP(FastMCP):
         if data.get("status") in {"ok", "empty", "partial"}:
             schema = tool.outputSchema
             data = compact(data, schema, schema.get("$defs", {}))
-        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        encoded = to_json(data)
         mode = data.get("transport") or ("browser" if stats.browser else "http" if stats.requests else "live")
-        await self.record(name, start, acquired, data.get("status"), len(text.encode()), mode, stats)
-        return [TextContent(type="text", text=text)], data
+        await self.record(name, start, acquired, data.get("status"), len(encoded), mode, stats)
+        return [TextContent(type="text", text=encoded.decode())], data
 
     async def record(self, name, start, acquired, status, size=0, mode="live", stats=None):
         if not self._serving:

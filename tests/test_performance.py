@@ -143,6 +143,27 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         row = performance.history(self.root, 1)[self.name]
         self.assertEqual((row["calls"],row["p50_ms"],row["p95_ms"]), (4,30,60))
 
+    def test_summary_matches_detailed_history(self):
+        at = datetime.now(parsers.TZ).isoformat()
+        for i, (status, mode) in enumerate([("ok","http"), ("empty","http"), ("ok","joined"),
+                                          ("partial","http"), ("ok","shared_cache"),
+                                          ("invalid_input","live"), ("request_failed","http")]):
+            performance.record(self.root,("sample",at,status,i,0,123,mode,0,0,0,0))
+        brief = performance.history(self.root)["sample"]
+        detail = performance.history(self.root,30)["sample"]
+        self.assertEqual(brief,{k:detail[k] for k in brief})
+        self.assertEqual(brief["errors"],1)
+
+    async def test_content_matches_structured_unicode(self):
+        from json import loads
+        sample = self.notice.model_copy(update={"message":"中文和符号 🐈"})
+        with patch.object(notices,"query",return_value=sample):
+            for _ in range(2):
+                blocks,data=await self.server.call_tool(self.name,{})
+                self.assertEqual(loads(blocks[0].text),data)
+                self.assertEqual(performance.history(self.root)[self.name]["bytes"],
+                                 len(blocks[0].text.encode()))
+
     async def test_course_lookup(self):
         item = elearning.Item(id="1", course_id="1", title="Logic", url="https://example.org/")
         result = elearning.Result(status="ok",message="ok",items=[item])

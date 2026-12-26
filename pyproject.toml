@@ -9,4 +9,5 @@ dependencies = [
     "httpx>=0.28,<1",
     "mcp>=1.25,<2",
     "playwright>=1.51,<2",
+    "pydantic-core>=2,<3",
 ]
