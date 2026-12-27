@@ -66,8 +66,8 @@ def _jwgl_cookies(cookies):
     ]
 
 
-async def _read_portal_http(client, snapshot, root, request, reader, *, verified_page=None):
-    context = SimpleNamespace(request=client, verified_page=verified_page)
+async def _read_portal_http(client, snapshot, root, request, reader, *, verified_terms=None):
+    context = SimpleNamespace(request=client, verified_terms=verified_terms)
     result = await reader(context, root, request, api_only=True)
     if result.status == "login_required":
         return None
@@ -180,11 +180,11 @@ async def read_with_jwgl_session(root, request, reader):
         async with jwgl_cas.new_client(scope=("jwgl", root)) as client:
             authenticated = await jwgl_cas.establish(root, client)
             if authenticated:
-                cookies, verified_page = authenticated
+                cookies, verified_terms = authenticated
                 snapshot = _JwglSession(key, monotonic() + _JWGL_SESSION_TTL, http_cookies=cookies)
                 try:
                     result = await _read_portal_http(client, snapshot, root, request, reader,
-                                                     verified_page=verified_page)
+                                                     verified_terms=verified_terms)
                 except BrowserNeeded:
                     render_cookies = snapshot.for_browser()
                 else:
@@ -213,10 +213,6 @@ async def read_with_jwgl_session(root, request, reader):
 
 async def timetable_page(context, page, base: str, *, root=None):
     url = base + b.TIMETABLE_PATH
-    if page is None and url == jwgl_cas.TIMETABLE and isinstance(context, SimpleNamespace):
-        verified = vars(context).pop("verified_page", None)
-        if verified:
-            return verified
     try:
         html = await b.get_body(context, url, url)
     except p.SourceError as error:
@@ -243,10 +239,14 @@ def _seed_terms(root, scope, terms, now):
                                       public_cache.TTL[name], scope=scope, seed=True)
 
 
-async def timetable_terms(context, page, base, *, root=None):
-    scope = public_cache.academic_scope(root) if root and runtime.managed.get() else None
-    html = await timetable_page(context, page, base, root=root)
-    terms = p.semester_entries(html)
+async def timetable_terms(context, page, base, *, root=None, seed=True):
+    scope = public_cache.academic_scope(root) if seed and root and runtime.managed.get() else None
+    terms = None
+    if page is None and base + b.TIMETABLE_PATH == jwgl_cas.TIMETABLE and isinstance(context, SimpleNamespace):
+        terms = vars(context).pop("verified_terms", None)
+    if terms is None:
+        html = await timetable_page(context, page, base, root=root)
+        terms = p.semester_entries(html)
     if scope:
         await asyncio.to_thread(_seed_terms, root, scope, terms, datetime.now(p.TZ))
     return terms
@@ -284,7 +284,7 @@ def _cached_term(root):
 
 async def _table_term(context, page, base, wanted, root, *, infer_week=False):
     if (wanted is None and page is None and root and runtime.managed.get() and base == b.JWGL
-            and not getattr(context, "verified_page", None)):
+            and not getattr(context, "verified_terms", None)):
         hit = await asyncio.to_thread(_cached_term, root)
         if hit:
             return hit

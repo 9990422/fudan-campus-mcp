@@ -10,13 +10,36 @@ from fdu_mcp import course_index, overview, parsers, performance, services
 
 class QueryReuse(unittest.IsolatedAsyncioTestCase):
     async def test_use_validated_page_only_once_on_exact_host(self):
-        ctx = SimpleNamespace(verified_page="verified")
+        verified = ("7", {"7": {"startDate": "2026-09-06"}})
+        ctx = SimpleNamespace(verified_terms=verified)
         base = services.b.JWGL
-        with patch.object(services.b, "get_body", AsyncMock(return_value="fresh")) as fetch:
-            self.assertEqual(await services.timetable_page(ctx, None, "https://example.org"), "fresh")
-            self.assertEqual(await services.timetable_page(ctx, None, base), "verified")
-            self.assertEqual(await services.timetable_page(ctx, None, base), "fresh")
+        with patch.object(services.b, "get_body", AsyncMock(return_value="fresh")) as fetch, \
+                patch.object(parsers, "semester_entries", return_value="parsed") as parse:
+            self.assertEqual(await services.timetable_terms(ctx, None, "https://example.org"), "parsed")
+            self.assertIs(await services.timetable_terms(ctx, None, base), verified)
+            self.assertEqual(await services.timetable_terms(ctx, None, base), "parsed")
+            self.assertEqual(parse.call_count, 2)
             self.assertEqual(fetch.await_count, 2)
+
+    async def test_single_parse_for_student_context(self):
+        from fdu_mcp import student_record
+        terms = ("9", {"9": dict(nameZh="学期", startDate="2026-09-06")})
+        with patch.object(services.b, "read_routes", return_value={"jwgl": services.b.JWGL}), \
+                patch.object(services, "timetable_page", return_value="page"), \
+                patch.object(parsers, "semester_entries", return_value=terms) as parse, \
+                patch.object(services.b, "get_body", return_value='{"studentTableVms":[{"id":7}]}'), \
+                patch.object(student_record, "_student_code", return_value="demo"):
+            result = await student_record._load_student_context(None, None, None)
+        self.assertEqual(result[1:], (7, "demo", {"9": "学期"}, ["9"]))
+        parse.assert_called_once_with("page")
+
+    def test_unrelated_options_cannot_seed_semesters(self):
+        decoy = '<select><option value="99"></option></select>'
+        selector = '<select id="allSemesters"><optgroup><option value="7"></option></optgroup></select>'
+        data = """<script>var semesters = JSON.parse('[{"id":7}]');</script>"""
+        self.assertEqual(parsers.semester_entries(decoy + selector + data)[0], "7")
+        with self.assertRaises(parsers.SourceError):
+            parsers.semester_entries(decoy + data)
 
     async def test_course_index_expires_and_isolates_sessions(self):
         ctx = SimpleNamespace(request=None, course_key="a")

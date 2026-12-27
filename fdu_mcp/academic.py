@@ -313,14 +313,14 @@ async def read(context, root, request, *, api_only=False):
                           selected_courses=courses, fetched_at=datetime.now(parsers.TZ))
         endpoint = base + SEARCH
         if request.operation != "syllabus":
-            html = await services.timetable_page(context, page, base, root=root)
+            terms = await services.timetable_terms(context, page, base, root=root, seed=False)
         if request.operation == "week":
-            return teaching_week(html, date.fromisoformat(request.day) if request.day else datetime.now(parsers.TZ).date(),
-                                 request.semester_id)
+            day = date.fromisoformat(request.day) if request.day else datetime.now(parsers.TZ).date()
+            return week_from_terms(*terms, day, request.semester_id)
         if request.operation == "semesters":
-            return semester_result(*parsers.semester_entries(html), datetime.now(parsers.TZ))
+            return semester_result(*terms, datetime.now(parsers.TZ))
         if request.operation == "lessons":
-            default, entries = parsers.semester_entries(html)
+            default, entries = terms
             current, _ = parsers.resolve_semester(default, entries)
             sid = current
             if request.semester_id:

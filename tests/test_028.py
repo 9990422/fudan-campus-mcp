@@ -132,7 +132,7 @@ class TermCacheTests(IsolatedAsyncioTestCase):
                                                          infer_week=True))[2], 2)
             terms.assert_not_awaited()
             for page, wanted, verified in [(object(), None, None), (None, "7", None), (None, None, "page")]:
-                await services._table_term(SimpleNamespace(verified_page=verified), page, browser.JWGL, wanted, self.root)
+                await services._table_term(SimpleNamespace(verified_terms=verified), page, browser.JWGL, wanted, self.root)
             self.assertEqual(terms.await_count, 3)
         self.assertNotIn(b"studentTableVms", (self.root / public_cache.DATABASE).read_bytes())
 
