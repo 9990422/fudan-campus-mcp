@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel
 from .schema import SharedResult
 
-from . import browser, live, parsers, runtime, services
+from . import browser, live, parsers, public_cache, runtime, services
 
 SEARCH = "/student/for-std/lesson-search"
 NUMBER = re.compile(r"[1-9][0-9]{0,17}\Z")
@@ -149,6 +149,43 @@ def week_result(day, sid, start, end):
     message = "已按教务首个教学周计算。" if end is not None else "已按教务首个教学周计算，学校未提供学期结束日期。"
     return Result(status="ok", day=day, semester_id=sid, week=week, week_start=monday,
                   week_end=monday + timedelta(days=6), message=message, fetched_at=datetime.now(parsers.TZ))
+
+
+def cached_week(root, scope, arguments):
+    """Project a dated week without giving the source another lease."""
+    raw = (arguments or {}).get("day")
+    if not isinstance(raw, str) or arguments.get("semester_id") is not None:
+        return None
+    day = date.fromisoformat(raw)
+    if day.isoformat() != raw:
+        return None
+    key = ("fudan_jw_semesters", "{}")
+    hit = public_cache.exchange(root, key, ttl=public_cache.TTL[key[0]], scope=scope)
+    if not hit:
+        return None
+    source = Result.model_validate(hit[1])
+    now = datetime.now(parsers.TZ)
+    stamp = source.fetched_at
+    if (not stamp or not stamp.tzinfo or stamp.date() != now.date() or source.day != now.date()
+            or not 0 <= (now - stamp).total_seconds() < public_cache.TTL["fudan_jw_teaching_week"]):
+        return None
+    terms = source.semesters or []
+    if any(not t.teaching_start or t.teaching_start.weekday() != 0 or
+           not t.id.isascii() or not t.id.isdigit() for t in terms):
+        return None
+    begun = [t for t in terms if t.teaching_start <= day]
+    if not begun:
+        return None
+    latest = max(t.teaching_start for t in begun)
+    matches = [t for t in begun if t.teaching_start == latest]
+    if len(matches) != 1:
+        return None
+    term = matches[0]
+    if not term.end_date or day > term.end_date:
+        return None
+    result = week_result(day, term.id, latest, term.end_date)
+    result.fetched_at = stamp
+    return result.model_dump_json(exclude_none=True), result.model_dump(mode="json", exclude_none=True)
 
 
 def selected_courses(table):

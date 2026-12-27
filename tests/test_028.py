@@ -175,6 +175,42 @@ class TermCacheTests(IsolatedAsyncioTestCase):
             result = await academic.read(SimpleNamespace(),self.root,req,api_only=True)
             self.assertEqual(result.status,"invalid_input")
 
+    async def test_week_projection_preserves_age_and_bypasses_on_refresh(self):
+        await app.server.prepare(serving=True)
+        self.addAsyncCleanup(app.server.prepare)
+        target = self.now.date() + timedelta(days=7)
+        self.terms[1]["7"]["endDate"] = target.isoformat()
+        stamp = self.now - timedelta(seconds=min(120,self.now.second))
+        services._seed_terms(self.root,self.scope,self.terms,stamp)
+        args = {"day":target.isoformat()}
+        name = "fudan_jw_teaching_week"
+        expected = academic.week_from_terms(*self.terms,target,None)
+        expected.fetched_at = stamp
+        count = public_cache.count(self.root)
+        with patch.object(academic,"query",return_value=expected) as live_read:
+            blocks,result = await app.server.call_tool(name,args)
+            self.assertEqual(result,expected.model_dump(mode="json",exclude_none=True))
+            self.assertEqual(blocks[0].text,expected.model_dump_json(exclude_none=True))
+            self.assertEqual(public_cache.count(self.root),count)
+            live_read.assert_not_awaited()
+            await app.server.call_tool(name,dict(args,semester_id="7"))
+            await app.server.call_tool(name,dict(args,refresh=True))
+            self.assertEqual(live_read.await_count,2)
+
+    def test_projection_rejects_stale_ambiguous_and_out_of_term_dates(self):
+        self.terms[1]["7"]["endDate"] = self.now.date().isoformat()
+        args = {"day":self.now.date().isoformat()}
+        result = academic.semester_result(*self.terms,self.now)
+        body = result.model_dump(mode="json")
+        term = body["semesters"][0]
+        for data in (dict(body,semesters=[term,dict(term,id="8")]),
+                     dict(body,fetched_at=(self.now - timedelta(minutes=31)).isoformat()),
+                     dict(body,semesters=[dict(term,end_date=None)]),
+                     dict(body,semesters=[dict(term,end_date="2001-01-01")]),
+                     dict(body,semesters=[dict(term,teaching_start=None)])):
+            with patch.object(public_cache,"exchange",return_value=("",data)):
+                self.assertIsNone(academic.cached_week(self.root,self.scope,args))
+
     def test_uncertain_or_stale_metadata_is_ignored(self):
         result = academic.semester_result(*self.terms, self.now)
         body = result.model_dump(mode="json")

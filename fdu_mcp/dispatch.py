@@ -243,7 +243,7 @@ class CampusMCP(FastMCP):
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
-        return Health(status="ok", version="0.2.28", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status="ok", version="0.2.29", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)
@@ -350,8 +350,11 @@ class CampusMCP(FastMCP):
             if refresh or not scope:
                 return None
             checked = monotonic()
-            with suppress(sqlite3.Error, OSError, ValueError):
+            with suppress(sqlite3.Error, OSError, ValueError, OverflowError):
                 hit = await asyncio.to_thread(public_cache.exchange, root, key, ttl=ttl, scope=scope)
+                if not hit and name == "fudan_jw_teaching_week":
+                    from .academic import cached_week
+                    hit = await asyncio.to_thread(cached_week, root, scope, arguments)
                 if hit and public_cache.scope_for(root, name) == scope:
                     text, data = hit
                     await self.record(name, started, checked, "ok", len(text.encode()), "shared_cache")
