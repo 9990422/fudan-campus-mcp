@@ -105,6 +105,8 @@ class ElearningQuery(BaseModel):
 
     source: Literal["elearning"]
     operation: Literal["courses", "assignments", "announcements", "updates", "files", "assignment_detail", "read_file"]
+    # Local rendering hint. Older browser relays keep their original wire format.
+    excerpt_limit: StrictInt | None = Field(default=None, ge=1, le=50, exclude=True)
     course_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,17}$")
     since: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     assignment_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,17}$")

@@ -264,7 +264,7 @@ async def fudan_elearning_course_updates(
             return course_id
     operation = "updates" if kind == "all" else kind
     result = await elearning.query(live.ElearningQuery(
-        source="elearning", operation=operation, course_id=course_id, since=since,
+        source="elearning", operation=operation, course_id=course_id, since=since, excerpt_limit=limit,
     ))
     if limit and result.items and len(result.items) > limit:
         result.items = result.items[:limit]

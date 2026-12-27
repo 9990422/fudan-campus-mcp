@@ -163,6 +163,31 @@ class ElearningTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(item.id, item.kind) for item in result.items], [("1", "assignment")])
         self.assertEqual([report.status for report in result.sources], ["unsupported", "ok"])
 
+    async def test_announcement_limit_applies_after_stable_sort(self):
+        op = live.ElearningQuery(source="elearning",operation="announcements",course_id="7",excerpt_limit=2)
+        self.assertNotIn("excerpt_limit",op.model_dump())
+        rows = [dict(id=i,context_code="course_7",title="notice",message=f"<p>body {i}</p>",
+                     posted_at=f"2042-03-0{day}T10:00:00Z" if day else None)
+                for i,day in enumerate([1,0,3,3,2],1)]
+        with patch.object(elearning,"fetch_json",side_effect=[(rows[:2],'<?page=2>; rel="next"'),(rows[2:],"")]), \
+                patch.object(elearning,"announcement_excerpt",wraps=elearning.announcement_excerpt) as excerpt:
+            result = await elearning.read(None,op)
+            self.assertEqual([it.id for it in result.items],["3","4","5","1","2"])
+            self.assertEqual([it.excerpt for it in result.items[:2]],["body 3","body 4"])
+            self.assertEqual(excerpt.call_count,2)
+        with patch.object(elearning,"fetch_json",return_value=(rows,"")):
+            all_items = await elearning.read(None,op.model_copy(update={"excerpt_limit":None}))
+            self.assertEqual(result.items[:2],all_items.items[:2])
+            self.assertTrue(all(i.excerpt for i in all_items.items))
+
+    async def test_offscreen_announcement_still_checks_course(self):
+        op = live.ElearningQuery(source="elearning",operation="announcements",course_id="7",excerpt_limit=1)
+        data = [dict(id=1,title="valid",context_code="course_7"),dict(id=2,title="wrong",context_code="course_8")]
+        with patch.object(elearning,"fetch_json",return_value=(data,"")), \
+                patch.object(elearning,"announcement_excerpt",side_effect=AssertionError):
+            with self.assertRaises(SourceError):
+                await elearning.read(None,op)
+
     def test_submission_status_uses_only_explicit_canvas_evidence(self):
         cases = [
             ({"submission_types": ["online_upload"], "submission": {"workflow_state": "unsubmitted"}}, "pending"),

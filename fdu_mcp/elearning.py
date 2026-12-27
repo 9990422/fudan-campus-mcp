@@ -271,7 +271,11 @@ def submission_status(row) -> SubmissionStatus:
     return "unknown"
 
 
-def parse_item(row, operation, course_id):
+def announcement_excerpt(body):
+    return BeautifulSoup(body, "html.parser").get_text(" ", strip=True)[:600] if isinstance(body, str) else None
+
+
+def parse_item(row, operation, course_id, *, extract=True):
     item_id = str(row.get("id", ""))
     title = row.get("title" if operation == "announcements" else "name")
     if not IDENTIFIER.fullmatch(item_id) or not isinstance(title, str) or not title.strip():
@@ -292,8 +296,7 @@ def parse_item(row, operation, course_id):
                     kind="assignment", updated_at=timestamp(row.get("updated_at")))
     if row.get("context_code") != f"course_{course_id}":
         raise changed("eLearning 公告返回了意外的课程编号。")
-    body = row.get("message")
-    excerpt = BeautifulSoup(body, "html.parser").get_text(" ", strip=True)[:600] if isinstance(body, str) else None
+    excerpt = announcement_excerpt(row.get("message")) if extract else None
     return Item(id=item_id, course_id=course_id, title=title, url=supplied_url,
                 posted_at=timestamp(row.get("posted_at")), excerpt=excerpt, kind="announcement")
 
@@ -599,7 +602,9 @@ async def course_updates(request, operation):
     async def source(kind, label):
         try:
             async with asyncio.timeout(ANNOUNCEMENT_BUDGET if kind == "announcements" else None):
-                result = await read(request, operation.model_copy(update={"operation": kind, "since": since.isoformat()}))
+                result = await read(request, operation.model_copy(update={
+                    "operation": kind, "since": since.isoformat(), "excerpt_limit": operation.excerpt_limit or 50,
+                }))
             items = [item for item in result.items or [] if (stamp := item.updated_at or item.posted_at)
                      and stamp.date() >= since]
             return items, SourceReport(source=label, status="ok" if items else "empty",
@@ -647,11 +652,20 @@ async def read(request, operation: live.ElearningQuery):
         if operation.since:
             params.append(("start_date", operation.since))
     data = await rows(request, path, params)
-    items = [parse_item(row, kind, course) for row in data]
+    if kind == "announcements":
+        # Canvas pages need not be ordered. Validate even the non-visible rows.
+        pairs = [(parse_item(row, kind, course, extract=False), row.get("message")) for row in data]
+        pairs.sort(key=lambda pair: (pair[0].posted_at is not None, pair[0].posted_at), reverse=True)
+        visible = pairs[:operation.excerpt_limit]
+        if visible:
+            excerpts = await asyncio.to_thread(lambda: [announcement_excerpt(body) for _, body in visible])
+            for (item, _), excerpt in zip(visible, excerpts):
+                item.excerpt = excerpt
+        items = [item for item, _ in pairs]
+    else:
+        items = [parse_item(row, kind, course) for row in data]
     if kind == "assignments":
         items.sort(key=lambda item: (item.due_at is None, item.due_at))
-    elif kind == "announcements":
-        items.sort(key=lambda item: (item.posted_at is not None, item.posted_at), reverse=True)
     return Result(status="ok" if items else "empty", message="查询成功。" if items else "此范围没有数据。",
                   items=items, fetched_at=datetime.now(TZ))
 
