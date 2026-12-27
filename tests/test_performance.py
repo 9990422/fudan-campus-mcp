@@ -135,6 +135,44 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         row = performance.history(self.root, 1)[self.name]
         self.assertEqual((row["joined"],row["live_calls"],row["tracked_requests"]), (4,1,1))
 
+    async def test_live_explicit_defaults_join_only_during_inflight_request(self):
+        from fdu_mcp import forum
+
+        async def slow(*args):
+            await asyncio.sleep(.02)
+            return forum.ForumResult(status="empty", items=[], message="empty")
+
+        name = "fudan_forum_search"
+        with patch.object(forum, "query", side_effect=slow) as fetch:
+            responses = await asyncio.gather(
+                self.server.call_tool(name, {"keyword": "abc"}),
+                self.server.call_tool(name, {"keyword": "abc", "limit": 5, "scope": "content"}),
+                self.server.call_tool(name, {"keyword": "abc", "limit": 6}),
+                self.server.call_tool(name, {"keyword": "abc", "scope": "tags"}),
+            )
+            self.assertEqual(responses[0], responses[1])
+            self.assertEqual(fetch.await_count, 3)
+            await self.server.call_tool(name, {"keyword": "abc"})
+            self.assertEqual(fetch.await_count, 4)
+        self.assertEqual(performance.history(self.root, 1)[name]["joined"], 1)
+
+    async def test_wrong_type_default_cannot_borrow_valid_query(self):
+        invoked = []
+
+        async def fake(name, arguments, tool):
+            invoked.append(arguments)
+            await asyncio.sleep(.01)
+            return "done"
+
+        with patch.object(self.server, "_invoke", side_effect=fake):
+            await asyncio.gather(
+                self.server.call_tool("fudan_course_exams", {}),
+                self.server.call_tool("fudan_course_exams", {"include_finished": False}),
+                self.server.call_tool("fudan_course_exams", {"include_finished": 0}),
+            )
+        self.assertEqual(len(invoked), 2)
+        self.assertIs(type(invoked[1]["include_finished"]), int)
+
     def test_percentiles_exclude_cache_and_queue(self):
         stamp = datetime.now(parsers.TZ).isoformat()
         with patch.object(performance, "MAX_EVENTS", 4):
