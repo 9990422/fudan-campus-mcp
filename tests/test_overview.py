@@ -99,10 +99,11 @@ class DeadlineTest(unittest.IsolatedAsyncioTestCase):
             with (TemporaryDirectory() as directory,
                   patch.object(elearning, "read", AsyncMock(side_effect=[courses, *[rows] * len(expected)])) as read,
                   patch.object(elearning, "calendar_assignment_courses", calendar)):
-                entries, failures = await overview.deadlines(
+                entries, failures, matched = await overview.deadlines(
                     context, Path(directory), today, today, saved_session=True,
                 )
             self.assertEqual([call.args[1].course_id for call in read.await_args_list[1:]], expected)
+            self.assertEqual(matched, 3)
             self.assertEqual([item.submission_status for item in entries], ["submitted"] * len(expected))
             self.assertEqual(failures, [])
 

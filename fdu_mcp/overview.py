@@ -142,8 +142,10 @@ async def deadlines(context, root, start, end, *, saved_session=False, keyword=N
 
     selected = [course for course in courses
                 if not keyword or matches_course(keyword, course.title, course.course_code)]
+    matched = len(selected)
     candidates = {}
-    if saved_session and len(selected) >= 3:
+    narrow = keyword and matched and end - start < timedelta(days=7)
+    if saved_session and (matched >= 3 or narrow):
         try:
             async with asyncio.timeout_at(min(deadline, loop.time() + CALENDAR_BUDGET)):
                 candidates = await elearning.calendar_assignment_courses(
@@ -187,7 +189,7 @@ async def deadlines(context, root, start, end, *, saved_session=False, keyword=N
                     break
 
     if not selected:
-        return [], []
+        return [], [], matched
     tasks = [asyncio.create_task(worker()) for _ in range(min(4, len(selected)))]
     try:
         completed, _ = await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()),
@@ -205,7 +207,7 @@ async def deadlines(context, root, start, end, *, saved_session=False, keyword=N
         if row is None:
             results[i] = [], report(f"{ASSIGNMENTS} · {selected[i].title}", error=stopped or TimeoutError())
     return ([entry for entries, _ in results for entry in entries],
-            [error for _, error in results if error is not None])
+            [error for _, error in results if error is not None], matched)
 
 
 def interval(window, today):
@@ -298,9 +300,13 @@ def deadline_summary(result, now):
 
 async def assignment_source(context, root, start, end, *, saved_session=False, keyword=None):
     try:
-        entries, failures = await deadlines(context, root, start, end, saved_session=saved_session, keyword=keyword)
+        entries, failures, matched = await deadlines(
+            context, root, start, end, saved_session=saved_session, keyword=keyword)
         summary = report(ASSIGNMENTS, entries=entries) if not failures else p.SourceReport(
             source=ASSIGNMENTS, status="request_failed", message=f"有 {len(failures)} 门课的作业未完整读取。")
+        if keyword and not entries and not failures:
+            summary.message = (f"匹配到 {matched} 门 eLearning 课程，所选日期内没有到期作业。" if matched else
+                               "没有匹配的 eLearning 课程，请核对课程名称或代码。")
         return entries, [summary, *failures]
     except FAILURES as error:
         return [], [report(ASSIGNMENTS, error=error)]
@@ -371,7 +377,10 @@ async def assignments_result(root, request, context=None):
             found = await _recover_assignments(root, start, end, request)
         else:
             found = await assignment_source(context, root, start, end, **assignment_options(request))
-    return assemble(start, end, *found)
+    result = assemble(start, end, *found)
+    if request.course_keyword and result.status == "empty" and result.sources:
+        result.message = result.sources[0].message
+    return result
 
 
 async def _recover_assignments(root, start, end, request):

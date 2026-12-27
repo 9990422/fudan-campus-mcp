@@ -72,6 +72,38 @@ class DeadlineLimits(IsolatedAsyncioTestCase):
             await asyncio.sleep(4)
         self.read.side_effect = wait
         with patch.object(overview, "ASSIGNMENT_BUDGET", .04):
-            entries, failures = await overview.deadlines(*self.args, saved_session=True)
+            entries, failures, matched = await overview.deadlines(*self.args, saved_session=True)
+        self.assertEqual(matched, 40)
         self.assertEqual((entries, len(failures)), ([], 40))
         self.assertTrue(all(t.done() for t in workers))
+
+    async def test_named_short_range_uses_calendar_and_verified_assignments(self):
+        self.calendar.side_effect = None
+        self.calendar.return_value = {"31": {"44": self.now}}
+        self.read.return_value = [SimpleNamespace(title="a", id="44", due_at=self.now, url="", submission_status="pending")]
+        rows, reports = await overview.assignment_source(*self.args, saved_session=True, keyword="class 31")
+        self.assertEqual(self.calendar.await_args.args[1], ["31"])
+        self.assertEqual(self.read.await_args.args[2], {"44": self.now})
+        self.assertEqual((rows[0].assignment_id, rows[0].submission_status), ("44", "pending"))
+        self.assertEqual(reports[0].status, "ok")
+
+    async def test_course_miss_and_empty_range_are_distinct(self):
+        self.calendar.side_effect = None
+        self.calendar.return_value = {}
+        for keyword, message in (("not found", "没有匹配"), ("class 31", "没有到期作业")):
+            _, reports = await overview.assignment_source(*self.args, saved_session=True, keyword=keyword)
+            self.assertEqual(reports[0].status, "empty")
+            self.assertIn(message, reports[0].message)
+        self.calendar.assert_awaited_once()
+        self.read.assert_not_awaited()
+
+    async def test_named_calendar_fallback_and_long_range_preserve_results(self):
+        from datetime import timedelta
+        self.read.return_value = []
+        for delta in (6, 29):
+            args = (*self.args[:3], self.args[3] + timedelta(days=delta))
+            _, reports = await overview.assignment_source(*args, saved_session=True, keyword="class 31")
+            self.assertEqual(reports[0].status, "empty")
+        self.calendar.assert_awaited_once()
+        self.assertEqual(self.read.await_count, 2)
+        self.assertTrue(all(call.args[2] is None for call in self.read.await_args_list))
