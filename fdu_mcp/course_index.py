@@ -76,16 +76,25 @@ def clear_assignments(owner):
         _titles = None
 
 
-def remember_assignments(owner, course, items):
-    """One complete course at most. Do not retain descriptions or submission details."""
+def assignment_refs(course, items):
+    """Build just the bounded ID/title pairs, without publishing them yet."""
+    if not items or len(items) > 128 or any(i.course_id != course or i.kind != "assignment" for i in items):
+        return
+    if sum(len(i.title) + len(i.id) for i in items) <= 16384:
+        return tuple((i.id, i.title) for i in items)
+
+
+def remember_refs(owner, course, refs):
     global _titles
     if owner is None:
         return
     clear_assignments(owner)
-    if not items or len(items) > 128 or any(i.course_id != course or i.kind != "assignment" for i in items):
-        return
-    if sum(len(i.title) + len(i.id) for i in items) <= 16384:
-        _titles = owner, monotonic() + 60, course, tuple((i.id, i.title) for i in items)
+    if refs:
+        _titles = owner, monotonic() + 60, course, refs
+
+
+def remember_assignments(owner, course, items):
+    remember_refs(owner, course, assignment_refs(course, items))
 
 
 def assignment(owner, course, keyword):

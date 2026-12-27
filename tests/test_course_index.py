@@ -41,6 +41,44 @@ class CourseIndexTests(IsolatedAsyncioTestCase):
             self.assertIn("/assignments/2?", fetch.await_args.args[1])
             self.assertEqual(fetch.await_count, 2)
 
+    async def test_updates_use_full_source_not_visible_window_for_title_matches(self):
+        client = AsyncMock()
+        client.storage_state.return_value = {"cookies":self.cookies}
+        rows = [dict(id=1,course_id=7,name="Lab 1",updated_at="2031-01-02T00:00:00Z"),
+                dict(id=2,course_id=7,name="Lab 2",description="private",updated_at="2029-01-01T00:00:00Z")]
+        async def fetch(_,url):
+            if "/announcements?" in url:
+                return [],""
+            if "/assignments/2?" in url:
+                return dict(rows[1],description="live"),""
+            return rows,""
+        with patch.object(elearning.http_session,"new_context",return_value=client), \
+                patch.object(elearning,"fetch_json",side_effect=fetch) as read:
+            result = await app.fudan_elearning_course_updates(course_id="7",since="2030-01-01",limit=1)
+            self.assertEqual([item.id for item in result.items],["1"])
+            self.assertNotIn("Lab 2",result.model_dump_json())
+            self.assertNotIn("assignment_refs",result.model_dump_json())
+            self.assertNotIn("private",repr(course_index._titles))
+            self.assertIsNone(course_index.assignment(self.key,"7","Lab"))
+            detail = await app.fudan_elearning_assignment_detail(course_id="7",assignment_title="Lab 2")
+            self.assertEqual(detail.items[0].detail.instructions,"live")
+            self.assertEqual(read.await_count,3)
+
+    async def test_missing_assignment_source_does_not_publish_or_retain_refs(self):
+        client = AsyncMock()
+        client.storage_state.return_value = {"cookies":self.cookies}
+        prior = self.courses[0].model_copy(update={"course_id":"7","kind":"assignment"})
+        course_index.remember_assignments(self.key,"7",[prior])
+        async def fetch(_,url):
+            if "/announcements?" in url:
+                return [],""
+            raise elearning.SourceError("unsupported","no access")
+        with patch.object(elearning.http_session,"new_context",return_value=client), \
+                patch.object(elearning,"fetch_json",side_effect=fetch):
+            result = await app.fudan_elearning_course_updates(course_id="7")
+            self.assertEqual(result.status,"partial")
+            self.assertIsNone(course_index._titles)
+
     def test_assignment_scope_bounds_and_ambiguity(self):
         items = [i.model_copy(update={"course_id": "7", "kind": "assignment"}) for i in self.courses]
         course_index.remember_assignments(self.key, "7", items)

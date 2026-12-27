@@ -14,7 +14,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from .schema import SharedResult
 
 from . import browser, course_index, credentials, http_session, live, runtime
@@ -78,6 +78,7 @@ class FilePage(BaseModel):
 
 
 class Result(SharedResult):
+    _assignment_refs: tuple | None = PrivateAttr(default=None)
     status: Status | Literal["partial"]
     message: str
     source: str = "复旦 eLearning"
@@ -601,12 +602,19 @@ async def course_updates(request, operation):
     except ValueError:
         raise SourceError("invalid_input", "请提供有效的起始日期。") from None
 
+    refs = None
+
     async def source(kind, label):
+        nonlocal refs
         try:
             async with asyncio.timeout(ANNOUNCEMENT_BUDGET if kind == "announcements" else None):
                 result = await read(request, operation.model_copy(update={
                     "operation": kind, "since": since.isoformat(), "excerpt_limit": operation.excerpt_limit or 50,
                 }))
+            # The Assignments source is complete here. The visible time window
+            # alone cannot establish uniqueness for a later title lookup.
+            if kind == "assignments" and result.status == "ok" and not result.truncated and runtime.managed.get():
+                refs = course_index.assignment_refs(operation.course_id, result.items)
             items = [item for item in result.items or [] if (stamp := item.updated_at or item.posted_at)
                      and stamp.date() >= since]
             return items, SourceReport(source=label, status="ok" if items else "empty",
@@ -628,8 +636,10 @@ async def course_updates(request, operation):
         "partial" if available else reports[0].status
     )
     message = f"已检查 {since.isoformat()} 起的公告发布和作业更新。" if available else "课程公告和作业暂无法读取。"
-    return Result(status=status, message=message, fetched_at=datetime.now(TZ) if available else None,
-                  items=items[:50] if available else None, sources=reports, truncated=len(items) > 50)
+    result = Result(status=status, message=message, fetched_at=datetime.now(TZ) if available else None,
+                    items=items[:50] if available else None, sources=reports, truncated=len(items) > 50)
+    result._assignment_refs = refs
+    return result
 
 
 async def _announcement_items(stream, course, limit):
@@ -735,6 +745,9 @@ def _index_result(owner, operation, result):
         course_index.remember(owner, result.items if complete else None)
     elif operation.operation == "assignments":
         course_index.remember_assignments(owner, operation.course_id, result.items if complete else None)
+    elif operation.operation == "updates":
+        course_index.remember_refs(owner, operation.course_id, result._assignment_refs)
+        result._assignment_refs = None
 
 
 async def _read_saved(request, owner, operation):
