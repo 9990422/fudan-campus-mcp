@@ -267,6 +267,8 @@ def parse_item(row, operation, course_id):
     else:
         supplied_url = ORIGIN + urlsplit(supplied_url).path
     if operation == "assignments":
+        if row.get("course_id") is not None and str(row["course_id"]) != course_id:
+            raise changed("eLearning 返回了其他课程的作业。")
         return Item(id=item_id, course_id=course_id, title=title, url=supplied_url,
                     due_at=timestamp(row.get("due_at")), submission_status=submission_status(row),
                     kind="assignment", updated_at=timestamp(row.get("updated_at")))
@@ -518,8 +520,6 @@ async def assignment_detail(request, operation):
             raise SourceError("invalid_input", "请提供非空作业标题。")
         matches = []
         for row in await rows(request, f"/api/v1/courses/{course}/assignments", [("include[]", "submission")]):
-            if row.get("course_id") is not None and str(row["course_id"]) != course:
-                raise changed("eLearning 返回了其他课程的作业。")
             item = parse_item(row, "assignments", course)
             if key in normalize(item.title):
                 matches.append(item)
@@ -667,9 +667,29 @@ def existing_course(name):
 
 
 def _index_result(owner, operation, result):
+    complete = result.status == "ok" and not result.truncated
     if operation.operation == "courses":
-        complete = result.status == "ok" and not result.truncated
         course_index.remember(owner, result.items if complete else None)
+    elif operation.operation == "assignments":
+        course_index.remember_assignments(owner, operation.course_id, result.items if complete else None)
+
+
+async def _read_saved(request, owner, operation):
+    if operation.operation == "assignment_detail" and operation.assignment_id is None and operation.keyword:
+        ref = course_index.assignment(owner, operation.course_id, operation.keyword)
+        if ref:
+            ident, title = ref
+            direct = operation.model_copy(update={"assignment_id": ident, "keyword": None})
+            try:
+                detail = await read(request, direct)
+            except SourceError as error:
+                if error.status != "unsupported":
+                    raise
+            else:
+                if detail.items and detail.items[0].title == title:
+                    return detail
+            course_index.clear_assignments(owner)
+    return await read(request, operation)
 
 
 async def save_session(context, root):
@@ -751,7 +771,7 @@ async def query(operation):
                     client = await http_session.new_context(
                         storage_state={"cookies": cookies, "origins": []}, scope=("elearning", root))
                     try:
-                        result = await read(client, operation)
+                        result = await _read_saved(client, owner, operation)
                         if not path.exists() or path.read_bytes() != original:
                             course_index.forget(owner)
                             return Result(status="login_required", message="会话已更换，请重新查询。")
@@ -785,7 +805,7 @@ async def query(operation):
                         state = {"cookies": canvas_cookies(snapshot["cookies"]), "origins": []}
                         request = await http_session.new_context(storage_state=state, scope=("elearning", root))
                         try:
-                            result = await read(request, operation)
+                            result = await _read_saved(request, owner, operation)
                             _index_result(owner, operation, result)
                             state = await request.storage_state()
                             updated = canvas_cookies(state["cookies"])

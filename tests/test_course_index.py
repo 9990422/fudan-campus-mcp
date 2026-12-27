@@ -16,6 +16,7 @@ class CourseIndexTests(IsolatedAsyncioTestCase):
         self.path.write_text(json.dumps({"cookies": self.cookies}), encoding="utf-8")
         self.enterContext(patch.object(browser, "state_dir", return_value=self.root))
         self.enterContext(patch.object(course_index, "_entry", None))
+        self.enterContext(patch.object(course_index, "_titles", None))
         self.enterContext(patch.object(live, "relay", return_value=None))
         self.addCleanup(runtime.managed.reset, runtime.managed.set(True))
         self.addCleanup(runtime.elearning_fast.reset, runtime.elearning_fast.set(AsyncMock()))
@@ -23,6 +24,51 @@ class CourseIndexTests(IsolatedAsyncioTestCase):
         self.courses = [elearning.Item(id=str(i), course_id=str(i), title=name, course_code=f"LAB{i}",
                                        url="https://example.org", excerpt="private")
                         for i, name in enumerate(["数学分析", "数学实验"], start=1)]
+
+    async def test_follow_up_title_still_fetches_live_permissions(self):
+        client = AsyncMock()
+        client.storage_state.return_value = {"cookies": [dict(self.cookies[0], value="rotated")]}
+        rows = [dict(id=i, course_id=7, name=f"实验 {i}", description="private") for i in (1, 2)]
+        with patch.object(elearning.http_session, "new_context", return_value=client), \
+                patch.object(elearning, "fetch_json", side_effect=[
+                    (rows, ""), (dict(rows[1], can_submit=False, description="live"), "")]) as fetch:
+            listed = await app.fudan_elearning_course_updates(course_id="7", kind="assignments", limit=1)
+            self.assertTrue(listed.truncated)
+            self.assertNotIn("private", repr(course_index._titles))
+            detail = await app.fudan_elearning_assignment_detail(course_id="7", assignment_title="实验 ２")
+            self.assertEqual(detail.items[0].detail.instructions, "live")
+            self.assertIs(detail.items[0].detail.can_submit, False)
+            self.assertIn("/assignments/2?", fetch.await_args.args[1])
+            self.assertEqual(fetch.await_count, 2)
+
+    def test_assignment_scope_bounds_and_ambiguity(self):
+        items = [i.model_copy(update={"course_id": "7", "kind": "assignment"}) for i in self.courses]
+        course_index.remember_assignments(self.key, "7", items)
+        self.assertIsNone(course_index.assignment(self.key, "7", "数学"))
+        self.assertIsNone(course_index.assignment("another", "7", "分析"))
+        self.assertIsNone(course_index.assignment(self.key, "8", "分析"))
+        self.assertEqual(course_index.assignment(self.key, "7", "分析")[0], "1")
+        with patch.object(course_index, "monotonic", return_value=course_index._titles[1]):
+            self.assertIsNone(course_index.assignment(self.key, "7", "分析"))
+        for bad in (items * 65, [], self.courses, [items[0].model_copy(update={"title": "a" * 16384})]):
+            course_index.remember_assignments(self.key, "7", bad)
+            self.assertIsNone(course_index._titles)
+
+    async def test_stale_title_falls_back_but_login_error_stops(self):
+        item = self.courses[0].model_copy(update={"kind": "assignment"})
+        op = live.ElearningQuery(source="elearning", operation="assignment_detail", course_id="1", keyword="分析")
+        renamed = dict(course_id=1, name="新名称", id=1)
+        for first in ((renamed, ""), elearning.SourceError("unsupported", "gone")):
+            course_index.remember_assignments(self.key, "1", [item])
+            with patch.object(elearning, "fetch_json", side_effect=[first, ([renamed], "")]) as fetch:
+                result = await elearning._read_saved(None, self.key, op)
+                self.assertEqual((fetch.await_count, result.status), (2, "empty"))
+                self.assertIsNone(course_index._titles)
+        course_index.remember_assignments(self.key, "1", [item])
+        with patch.object(elearning, "fetch_json", side_effect=elearning.login_required()) as fetch:
+            with self.assertRaises(elearning.SourceError):
+                await elearning._read_saved(None, self.key, op)
+            self.assertEqual(fetch.await_count, 1)
 
     def test_only_minimal_fields_and_bounded_size(self):
         course_index.remember(self.key, self.courses)

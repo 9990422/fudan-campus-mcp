@@ -18,6 +18,7 @@ class Course(NamedTuple):
 
 
 _entry = None
+_titles = None
 
 
 def matches(keyword, *values):
@@ -36,13 +37,15 @@ def forget(owner):
     global _entry
     if _entry and _entry[0] == owner:
         _entry = None
+    clear_assignments(owner)
 
 
 def remember(owner, items):
     global _entry
     if owner is None:
         return
-    forget(owner)
+    if _entry and _entry[0] == owner:
+        _entry = None
     if not items or len(items) > MAX_COURSES:
         return
     refs = tuple(Course(c.course_id, c.title, c.course_code) for c in items)
@@ -51,9 +54,11 @@ def remember(owner, items):
 
 
 def rotate(previous, current):
-    global _entry
+    global _entry, _titles
     if _entry and _entry[0] == previous and current:
         _entry = (current, *_entry[1:])
+    if _titles and _titles[0] == previous and current:
+        _titles = (current, *_titles[1:])
 
 
 def lookup(owner):
@@ -63,3 +68,31 @@ def lookup(owner):
     if _entry and _entry[0] == owner:
         return _entry[2]
     return ()
+
+
+def clear_assignments(owner):
+    global _titles
+    if _titles and _titles[0] == owner:
+        _titles = None
+
+
+def remember_assignments(owner, course, items):
+    """One complete course at most. Do not retain descriptions or submission details."""
+    global _titles
+    if owner is None:
+        return
+    clear_assignments(owner)
+    if not items or len(items) > 128 or any(i.course_id != course or i.kind != "assignment" for i in items):
+        return
+    if sum(len(i.title) + len(i.id) for i in items) <= 16384:
+        _titles = owner, monotonic() + 60, course, tuple((i.id, i.title) for i in items)
+
+
+def assignment(owner, course, keyword):
+    global _titles
+    if _titles and monotonic() >= _titles[1]:
+        _titles = None
+    if not _titles or _titles[0] != owner or _titles[2] != course or not keyword.strip():
+        return None
+    candidates = [ref for ref in _titles[3] if matches(keyword, ref[1])]
+    return candidates[0] if len(candidates) == 1 else None
