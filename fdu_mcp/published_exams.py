@@ -46,8 +46,9 @@ def download_text(command: str) -> str:
         raise p.changed("无法提取公开课表的文本。") from None
 
 
-def parse(text: str, lessons: dict[str, tuple[str, str]]) -> list[p.Item]:
-    matches = defaultdict(list)
+def exam_rows(text):
+    """Extract only public fields. Defer validation of exam times to the matched lessons."""
+    exams = []
     found_header = False
     for page_number, page in enumerate(text.split("\f"), start=1):
         found_header |= all(label in page for label in ("选课序号", "课程名称", "考试时间"))
@@ -57,33 +58,44 @@ def parse(text: str, lessons: dict[str, tuple[str, str]]) -> list[p.Item]:
         rows = [(index, match[1].casefold()) for index, line in enumerate(lines)
                 if (match := LESSON.match(line.strip()))]
         for (start, code), (end, _) in zip(rows, rows[1:] + [(len(lines), "")]):
-            if code not in lessons:
-                continue
-            course_code, course_name = lessons[code]
-            if not lines[start].strip().split(maxsplit=1)[1].startswith(course_name + " "):
-                continue
             section = [line.strip() for line in lines[start + 1:end]]
             fields = [match.groups() for line in section if (match := EXAM_FIELD.fullmatch(line))]
             if not fields:
                 continue
             dates = [value for label, value in fields if label == "考试日期"]
             times = [value for label, value in fields if label == "考试时间"]
-            try:
-                if len(dates) != 1 or len(times) > 1 or not p.DATE.fullmatch(dates[0]):
-                    raise ValueError
-                if times and not re.fullmatch(r"\d{1,2}:\d{2}\s*[-–—]\s*\d{1,2}:\d{2}", times[0]):
-                    raise ValueError
-                dates_and_times = p.exam_times(dates[0], times[0] if times else None)
-            except ValueError:
-                raise p.changed("公开课表中匹配到的考试日期或时间无法识别。") from None
             types = EXAM_TYPES.intersection(section)
-            matches[code].append(p.Item(
-                category="普通课程考试", source=SOURCE, source_url=f"{AUTUMN_2026_PDF}#page={page_number}",
-                title=course_name, course_code=course_code, exam_type=next(iter(types)) if len(types) == 1 else None,
-                **dates_and_times,
-            ))
+            heading = lines[start].strip().split(maxsplit=1)[1]
+            exams.append((code, page_number, heading, dates, times, next(iter(types)) if len(types) == 1 else None))
     if not found_header:
         raise p.changed("未找到公开课表的选课序号与考试列。")
+    return exams
+
+
+def parse(text: str, lessons: dict[str, tuple[str, str]]) -> list[p.Item]:
+    return match_rows(exam_rows(text), lessons)
+
+
+def match_rows(rows, lessons):
+    matches = defaultdict(list)
+    for code, page_number, heading, dates, times, exam_type in rows:
+        if code not in lessons:
+            continue
+        course_code, course_name = lessons[code]
+        if not heading.startswith(course_name + " "):
+            continue
+        try:
+            if len(dates) != 1 or len(times) > 1 or not p.DATE.fullmatch(dates[0]):
+                raise ValueError
+            if times and not re.fullmatch(r"\d{1,2}:\d{2}\s*[-–—]\s*\d{1,2}:\d{2}", times[0]):
+                raise ValueError
+            dates_and_times = p.exam_times(dates[0], times[0] if times else None)
+        except ValueError:
+            raise p.changed("公开课表中匹配到的考试日期或时间无法识别。") from None
+        matches[code].append(p.Item(
+            category="普通课程考试", source=SOURCE, source_url=f"{AUTUMN_2026_PDF}#page={page_number}",
+            title=course_name, course_code=course_code, exam_type=exam_type, **dates_and_times,
+        ))
     results = []
     for entries in matches.values():
         if len({(item.date, item.starts_at, item.ends_at) for item in entries}) > 1:
@@ -98,9 +110,24 @@ def cached_document(path, now):
     try:
         saved = json.loads(path.read_text(encoding="utf-8"))
         fetched_at = datetime.fromisoformat(saved["fetched_at"])
-        if (saved["source"] == AUTUMN_2026_PDF and fetched_at.tzinfo is not None
-                and timedelta(0) <= now - fetched_at < CACHE_TTL and isinstance(saved["text"], str)):
+        if (saved["source"] != AUTUMN_2026_PDF or fetched_at.tzinfo is None
+                or not timedelta(0) <= now - fetched_at < CACHE_TTL):
+            return None
+        if isinstance(saved.get("text"), str):  # legacy cache
             return saved["text"], fetched_at
+        rows = saved["exam_rows_v1"]
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 6:
+                return None
+            code, page, heading, dates, times, kind = row
+            if not (isinstance(code, str) and type(page) is int and page > 0 and isinstance(heading, str)
+                    and isinstance(dates, list) and isinstance(times, list)
+                    and all(isinstance(value, str) for value in dates + times)
+                    and (kind is None or kind in EXAM_TYPES)):
+                return None
+        return rows, fetched_at
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return None
@@ -122,20 +149,23 @@ async def supplement(table, monday, personal, include_finished, *, root=None) ->
                     lessons[code.casefold()] = (code, title)
         now = datetime.now(p.TZ)
         path = root / CACHE_NAME if root is not None else None
-        cached = cached_document(path, now)
+        cached = await asyncio.to_thread(cached_document, path, now)
         if not lessons:
             return [], p.SourceReport(
                 source=SOURCE, status="empty", fetched_at=cached[1] if cached else None,
                 cached=cached is not None, message="没有需要补查公开排考的教学班。")
         if cached:
-            document, fetched_at = cached
+            rows, fetched_at = cached
+            if isinstance(rows, str):
+                rows = await asyncio.to_thread(exam_rows, rows)
         else:
             command = shutil.which("pdftotext")
             if command is None:
                 raise p.SourceError("unsupported", "本机缺少公开排考所用的 pdftotext。")
             document = await asyncio.wait_for(asyncio.to_thread(download_text, command), timeout=19)
             fetched_at = datetime.now(p.TZ)
-        parsed = await asyncio.to_thread(parse, document, lessons)
+            rows = await asyncio.to_thread(exam_rows, document)
+        parsed = await asyncio.to_thread(match_rows, rows, lessons)
         items = [
             item for item in parsed
             if monday <= item.date < monday + timedelta(weeks=26)
@@ -143,7 +173,9 @@ async def supplement(table, monday, personal, include_finished, *, root=None) ->
         ]
         if cached is None and path is not None:
             with suppress(OSError):
-                save_private_json(path, {"source": AUTUMN_2026_PDF, "fetched_at": fetched_at.isoformat(), "text": document})
+                await asyncio.to_thread(save_private_json, path, {
+                    "source": AUTUMN_2026_PDF, "fetched_at": fetched_at.isoformat(), "exam_rows_v1": rows,
+                })
         return items, p.SourceReport(
             source=SOURCE, status="ok" if items else "empty", fetched_at=fetched_at, cached=cached is not None,
             message="已核对公开课表。公开排考时间可能调整，考场以学校个人考试页为准。",
