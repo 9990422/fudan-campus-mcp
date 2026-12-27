@@ -202,7 +202,6 @@ class CampusMCP(FastMCP):
 
     async def health(self, probe, days=None):
         from . import grab
-        from collections import Counter
         if not hasattr(self, "_catalog"):
             await self.prepare()
         info = None
@@ -225,8 +224,12 @@ class CampusMCP(FastMCP):
         with suppress(OSError, IndexError, ValueError):
             rss = int(Path("/proc/self/status").read_text().split("VmRSS:")[1].split()[0])
         counts = {}
+        health_status = "ok"
         if "fudan_venue_grab_status" in self._catalog and grab.root_dir().exists():
-            counts = dict(Counter(t.status for t in await asyncio.to_thread(grab.load_tasks)))
+            try:
+                counts = await asyncio.to_thread(performance.task_counts, grab.root_dir())
+            except (OSError, sqlite3.Error, ValueError):
+                health_status = "partial"
         history = {}
         with suppress(sqlite3.Error, OSError):
             history = await asyncio.to_thread(metrics, days)
@@ -243,7 +246,9 @@ class CampusMCP(FastMCP):
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
-        return Health(status="ok", version="0.2.30", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        if health_status == "partial":
+            detail = {**(detail or {}), "task_counts": "任务库暂时无法读取，任务数量未知。"}
+        return Health(status=health_status, version="0.2.31", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)

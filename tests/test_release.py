@@ -1,5 +1,7 @@
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -96,6 +98,44 @@ class ReleaseTest(unittest.IsolatedAsyncioTestCase):
             calendar.assert_awaited_once()
             run.assert_awaited_once()
             submit.assert_not_awaited()
+
+    async def test_health_never_creates_or_migrates_task_storage(self):
+        self.enterContext(patch.dict(entry.server._catalog,{"fudan_venue_grab_status":object()}))
+        root = grab.root_dir()
+        root.mkdir()
+        self.assertEqual((await entry.server.health(None)).task_counts,{})
+        self.assertEqual(list(root.iterdir()),[])
+        task = grab.Task(id="1",venue_name="mock",day="2030-01-01",times=[],phone="private")
+        grab._store().write_text(json.dumps([task.model_dump()]))
+        result = await entry.server.health(None)
+        self.assertEqual(result.task_counts,{"scheduled":1})
+        self.assertNotIn("private",result.model_dump_json())
+        self.assertEqual(list(root.iterdir()),[grab._store()])
+        grab._store().write_text("{")
+        result = await entry.server.health(None)
+        self.assertEqual(result.status,"partial")
+        self.assertIn("task_counts",result.diagnostics)
+        self.assertEqual(grab._store().read_text(),"{")
+
+    async def test_health_during_task_write_sees_only_committed_rows(self):
+        self.enterContext(patch.dict(entry.server._catalog,{"fudan_venue_grab_status":object()}))
+        task = grab.Task(id="1",venue_name="mock",day="2030-01-01",times=[])
+        with grab._store_lock():
+            grab.save_tasks([task])
+        path = grab.root_dir()/"tasks.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM tasks")
+            with patch.object(grab,"load_tasks",side_effect=AssertionError):
+                result = await asyncio.wait_for(entry.server.health(None),1)
+            self.assertEqual((result.status,result.task_counts),("ok",{"scheduled":1}))
+            db.rollback()
+            db.execute("BEGIN EXCLUSIVE")
+            result = await asyncio.wait_for(entry.server.health(None,1),1)
+            self.assertEqual(result.status,"partial")
+            self.assertIn("task_counts",result.diagnostics)
+            self.assertIn("available_mib",result.diagnostics)
+        self.assertEqual(grab.load_tasks(),[task])
 
     def test_migration_and_recovery(self):
         grab.root_dir().mkdir()
