@@ -78,9 +78,9 @@ class GatewaySpeedTest(unittest.IsolatedAsyncioTestCase):
                 await vpn.read_with_session(AsyncMock(side_effect=TimeoutError))
             self.assertEqual(vpn.saved_vpn_cookies(self.root), [route("old")])
 
-    async def test_only_academic_pools_keep_two_idle_sockets_longer(self):
+    async def test_idle_expiry_is_scoped_and_idle_socket_cap_is_unchanged(self):
         with patch.object(httpx, "AsyncHTTPTransport", wraps=httpx.AsyncHTTPTransport) as create:
-            for system, expiry in (("jwgl", 65), ("elearning", 165), ("campus", 20), ("webvpn", 20)):
+            for system, expiry in (("jwgl", 65), ("elearning", 165), ("campus", 20), ("webvpn", 55)):
                 async with http_session.direct_client(scope=(system, self.root)):
                     limits = create.call_args.kwargs["limits"]
                     self.assertEqual((limits.keepalive_expiry, limits.max_keepalive_connections), (expiry, 2))
