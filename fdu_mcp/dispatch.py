@@ -119,7 +119,11 @@ class CampusMCP(FastMCP):
         managed = self._serving and not name.startswith("fudan_venue_")
         protect = managed and bool(tool.annotations and tool.annotations.readOnlyHint)
         limited = managed and runtime.low()
-        fast = managed and not limited and name in FAST_READS and (root / "elearning-session.json").is_file()
+        agenda = name == "fudan_academic_overview"
+        args = arguments or {}
+        ddl = agenda and (args.get("view") == "assignments" or args.get("window") == "overdue")
+        fast = (managed and not limited and (name in FAST_READS or ddl)
+                and (root / "elearning-session.json").is_file())
         gate = self._canvas if fast else self._public if name in INDEPENDENT else self._profile
         start = queued_at if queued_at is not None else monotonic()
         stats = performance.Activity()
@@ -139,6 +143,11 @@ class CampusMCP(FastMCP):
                     if managed:
                         browser.private_dir(root)
                     if gate is self._profile:
+                        # Mixed agendas also use Canvas. Take locks in the same order
+                        # as a fast read that must fall back to authentication.
+                        if agenda and managed:
+                            await stack.enter_async_context(self._canvas)
+                            await stack.enter_async_context(runtime.slot(root, "canvas-read"))
                         await profile_lane()
                     else:
                         await stack.enter_async_context(gate)
@@ -233,7 +242,7 @@ class CampusMCP(FastMCP):
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
-        return Health(status="ok", version="0.2.18", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status="ok", version="0.2.19", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)

@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from . import browser, course_index, elearning, http_session, live, parsers as p, published_exams, services
+from . import browser, course_index, elearning, http_session, live, parsers as p, published_exams, runtime, services
 from .course_index import matches as matches_course
 
 ASSIGNMENTS = "复旦 eLearning · 作业截止"
@@ -325,6 +325,10 @@ async def saved_assignment_source(root, start, end, *, keyword=None):
             context = SimpleNamespace(request=request, course_key=key)
             entries, reports = await assignment_source(context, root, start, end, saved_session=True, keyword=keyword)
             if not snapshot.exists() or snapshot.read_bytes() != original:
+                course_index.forget(key)
+                if runtime.elearning_fast.get() is not None:
+                    return [], [report(ASSIGNMENTS, error=p.SourceError(
+                        "login_required", "eLearning 会话已更换，请重新查询。"))]
                 return None
             if reports[0].status == "login_required":
                 course_index.forget(key)
@@ -334,7 +338,10 @@ async def saved_assignment_source(root, start, end, *, keyword=None):
                 updated = elearning.canvas_cookies(state["cookies"])
                 if updated and updated != cookies:
                     with suppress(OSError):
-                        elearning.rotate_snapshot(snapshot, key, updated)
+                        if runtime.elearning_fast.get() is None:
+                            elearning.rotate_snapshot(snapshot, key, updated)
+                        else:
+                            elearning.rotate_if_unchanged(snapshot, original, key, updated)
             return entries, reports
         finally:
             await request.dispose()
@@ -355,7 +362,13 @@ async def assignments_result(root, request, context=None):
     start, end = interval(request.window, datetime.now(p.TZ).date())
     found = await saved_assignment_source(root, start, end, **assignment_options(request))
     if found is None:
-        if context is None:
+        if context is None and (gate := runtime.elearning_fast.get()) is not None:
+            async with runtime.wait_budget():
+                await gate()
+            with browser.profile_lock() as locked:
+                async with browser.browser(locked) as active:
+                    found = await assignment_source(active, locked, start, end, **assignment_options(request))
+        elif context is None:
             async with browser.browser(root) as active:
                 found = await assignment_source(active, root, start, end, **assignment_options(request))
         else:
@@ -397,6 +410,8 @@ async def query(request):
         active = await live.relay(browser.state_dir(), request, Result)
         if active is not None:
             return active
+        if runtime.elearning_fast.get() is not None and (request.window == "overdue" or request.assignments_only):
+            return await assignments_result(browser.state_dir(), request)
         with browser.profile_lock() as root:
             if request.window == "overdue" or request.assignments_only:
                 return await assignments_result(root, request)

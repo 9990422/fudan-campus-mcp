@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
-from fdu_mcp import __main__ as entry, browser, elearning, live, academic, parsers, runtime, services
+from fdu_mcp import __main__ as entry, browser, elearning, live, academic, overview, parsers, runtime, services
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -150,6 +150,77 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.server._profile.locked())
             read.assert_awaited_once()
             recover_call.assert_awaited_once()
+
+    async def test_assignment_only_overlaps_teaching_system_but_not_another_canvas_read(self):
+        (self.root / elearning.SESSION_FILE).write_text("{}")
+        peak = active = 0
+
+        async def found(*args, **kwargs):
+            nonlocal active, peak
+            self.assertTrue(self.server._canvas.locked())
+            self.assertIsNotNone(runtime.elearning_fast.get())
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(.01)
+            active -= 1
+            return [], [overview.report(overview.ASSIGNMENTS, entries=[])]
+
+        with patch.object(runtime, "low", return_value=False), patch.object(live, "relay", return_value=None), \
+                patch.object(overview, "saved_assignment_source", side_effect=found), \
+                patch.object(browser, "browser", side_effect=AssertionError):
+            async with self.server._profile, asyncio.timeout(2):
+                calls = await asyncio.gather(
+                    self.server.call_tool("fudan_academic_overview", {"view": "assignments"}),
+                    self.server.call_tool("fudan_academic_overview", {"window": "overdue"}),
+                )
+        self.assertEqual([data["status"] for _, data in calls], ["empty", "empty"])
+        self.assertEqual(peak, 1)
+
+    async def test_ddl_recovery_acquires_exclusive_lane_once(self):
+        (self.root / elearning.SESSION_FILE).write_text("{}")
+
+        async def recover(*_, **kwargs):
+            self.assertTrue(self.server._profile.locked())
+            self.assertTrue(self.server._canvas.locked())
+            return [], [overview.report(overview.ASSIGNMENTS, entries=[])]
+
+        with patch.object(runtime, "low", return_value=False), patch.object(live, "relay", return_value=None), \
+                patch.object(overview, "saved_assignment_source", return_value=None) as saved, \
+                patch.object(overview, "assignment_source", side_effect=recover), patch.object(browser, "browser"):
+            _, data = await self.server.call_tool("fudan_academic_overview", {"view": "assignments"})
+            self.assertEqual(data["status"], "empty")
+            saved.assert_awaited_once()
+        self.assertFalse(self.server._profile.locked())
+        self.assertFalse(self.server._canvas.locked())
+
+    async def test_low_memory_keeps_ddl_exclusive(self):
+        (self.root / elearning.SESSION_FILE).write_text("{}")
+
+        async def found(*args, **kwargs):
+            self.assertTrue(self.server._profile.locked())
+            self.assertIsNone(runtime.elearning_fast.get())
+            return [], [overview.report(overview.ASSIGNMENTS, entries=[])]
+
+        with patch.object(runtime, "low", return_value=True), patch.object(live, "relay", return_value=None), \
+                patch.object(overview, "saved_assignment_source", side_effect=found):
+            _, data = await self.server.call_tool("fudan_academic_overview", {"view": "assignments"})
+            self.assertEqual(data["status"], "empty")
+
+    async def test_concurrent_ddl_snapshot_replacement_discards_results(self):
+        path = self.root / elearning.SESSION_FILE
+        path.write_text(json.dumps({"cookies": [{"name": "a", "domain": elearning.HOST, "value": "a"}]}))
+
+        async def swapped(*args, **kwargs):
+            path.write_text("{}")
+            return [], [overview.report(overview.ASSIGNMENTS, entries=[])]
+
+        with patch.object(runtime, "low", return_value=False), patch.object(live, "relay", return_value=None), \
+                patch.object(elearning.http_session, "new_context", return_value=AsyncMock()), \
+                patch.object(overview, "assignment_source", side_effect=swapped), \
+                patch.object(browser, "browser", side_effect=AssertionError):
+            _, data = await self.server.call_tool("fudan_academic_overview", {"view": "assignments"})
+        self.assertEqual(data["status"], "login_required")
+        self.assertEqual(path.read_text(), "{}")
 
     async def test_low_memory_serializes_public_reads(self):
         from fdu_mcp import notices

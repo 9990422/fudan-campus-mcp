@@ -663,6 +663,14 @@ def rotate_snapshot(path, owner, cookies):
         course_index.rotate(owner, course_index.key(path.parent, json.dumps(state).encode()))
 
 
+def rotate_if_unchanged(path, original, owner, cookies):
+    """A concurrent read may skip rotation, but must never overwrite a new session."""
+    with suppress(browser.ProfileBusy):
+        with browser.profile_lock():
+            if path.exists() and path.read_bytes() == original:
+                rotate_snapshot(path, owner, cookies)
+
+
 def existing_course(name):
     if not runtime.managed.get():
         return None
@@ -790,10 +798,7 @@ async def query(operation):
                         _index_result(owner, operation, result)
                         updated = canvas_cookies((await client.storage_state())["cookies"])
                         if updated and updated != cookies:
-                            with suppress(browser.ProfileBusy):
-                                with browser.profile_lock():
-                                    if path.exists() and path.read_bytes() == original:
-                                        rotate_snapshot(path, owner, updated)
+                            rotate_if_unchanged(path, original, owner, updated)
                         return result
                     except SourceError as error:
                         if error.status != "login_required":
