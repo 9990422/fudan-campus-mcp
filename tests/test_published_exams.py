@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from fdu_mcp import parsers, published_exams
@@ -25,7 +26,7 @@ class PublishedExamsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_document_cache_reuses_fetch_time_and_applies_current_personal_exclusions(self):
         with TemporaryDirectory() as directory, patch.object(
-            published_exams, "download_text", return_value=DOCUMENT,
+            published_exams, "download_text", return_value=(DOCUMENT, None),
         ) as download, patch.object(published_exams.shutil, "which", return_value="/bin/pdftotext"):
             root = Path(directory)
             monday = date(2026, 9, 7)
@@ -49,7 +50,7 @@ class PublishedExamsTest(unittest.IsolatedAsyncioTestCase):
         doc = "说明\f" + DOCUMENT + "不保存的无关内容\n\f" + extra
         monday = date(2026, 9, 7)
         with TemporaryDirectory() as directory, patch.object(
-            published_exams, "download_text", return_value=doc,
+            published_exams, "download_text", return_value=(doc, None),
         ), patch.object(published_exams.shutil, "which", return_value="dummy"):
             root = Path(directory)
             table = {"activities": [*TABLE["activities"], {"lessonCode": "hidden", "courseName": "个人选择"}]}
@@ -86,6 +87,51 @@ class PublishedExamsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(parsers.SourceError):
             published_exams.parse(DOCUMENT + "\f" + DOCUMENT.replace("08:30", "08:20"),
                                   {"math101.01": ("MATH101.01", "虚构数学")})
+
+    def test_not_modified_requires_a_valid_matching_validator(self):
+        for given, sent, ok in [('"v1"', '"v1"', True), ('"v1"', '"v2"', False),
+                                (None, None, False), ('"x"\nBad: x', None, False)]:
+            with patch.object(published_exams, "build_opener") as build, \
+                    patch.object(published_exams.subprocess, "run") as convert:
+                target = published_exams.AUTUMN_2026_PDF
+                build.return_value.open.side_effect = HTTPError(target, 304, "", {"ETag": sent}, None)
+                if ok:
+                    self.assertEqual(published_exams.download_text("unused", given), (None, given))
+                else:
+                    with self.assertRaises(parsers.SourceError):
+                        published_exams.download_text("unused", given)
+                request = build.return_value.open.call_args.args[0]
+                self.assertEqual(request.get_header("If-none-match"), published_exams.valid_etag(given))
+                convert.assert_not_called()
+
+    async def test_revalidation_changes_renews_or_reports_error(self):
+        monday = date(2026, 9, 7)
+        now = datetime.now(parsers.TZ)
+        record = {"source": published_exams.AUTUMN_2026_PDF, "fetched_at": (now - timedelta(hours=7)).isoformat(),
+                  "exam_rows_v1": published_exams.exam_rows(DOCUMENT), "etag": '"old"'}
+        with TemporaryDirectory() as directory, patch.object(published_exams, "download_text") as download, \
+                patch.object(published_exams.shutil, "which", return_value="dummy"):
+            root = Path(directory)
+            path = root / published_exams.CACHE_NAME
+            path.write_text(json.dumps(record), encoding="utf-8")
+            download.side_effect = [parsers.SourceError("request_failed", "offline"), (None, '"old"'),
+                                    (DOCUMENT.replace("08:30", "08:20"), '"new"')]
+            rows, error = await published_exams.supplement(TABLE, monday, [], True, root=root)
+            self.assertEqual((rows, error.status), ([], "request_failed"))
+            self.assertIsNone(published_exams.cached_document(path, now))
+            with patch.object(published_exams, "exam_rows", side_effect=AssertionError):
+                rows, report = await published_exams.supplement(TABLE, monday, [], True, root=root)
+                self.assertTrue(report.cached)
+                self.assertGreaterEqual(report.fetched_at, now)
+                self.assertEqual(rows[0].starts_at.minute, 30)
+                await published_exams.supplement(TABLE, monday, [], True, root=root)
+            self.assertEqual(download.call_count, 2)
+            path.write_text(json.dumps(record), encoding="utf-8")
+            rows, report = await published_exams.supplement(TABLE, monday, [], True, root=root)
+            self.assertFalse(report.cached)
+            self.assertEqual(rows[0].starts_at.minute, 20)
+            self.assertEqual(download.call_args.args[1], '"old"')
+            self.assertEqual(published_exams.cached_document(path, report.fetched_at).etag, '"new"')
 
     async def test_failed_download_creates_no_cache(self):
         with TemporaryDirectory() as directory, patch.object(
