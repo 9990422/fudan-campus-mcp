@@ -19,6 +19,30 @@ class DeadlineLimits(IsolatedAsyncioTestCase):
         self.original = elearning.deadline_items
         self.read = self.enterContext(patch.object(elearning, "deadline_items"))
 
+    async def test_calendar_failure_keeps_verified_groups_only(self):
+        for error in [parsers.changed("invalid batch"),TimeoutError()]:
+            self.calendar.reset_mock()
+            self.read.reset_mock()
+            self.calendar.side_effect = [{}, {"14":{"5":self.now}}, {}, error]
+            self.read.return_value = []
+            items,reports = await overview.assignment_source(*self.args,saved_session=True)
+            self.assertEqual((items,reports[0].status),([],"empty"))
+            self.assertEqual(self.calendar.await_count,4)
+            calls = {c.args[1].course_id:c.args[2] for c in self.read.await_args_list}
+            self.assertEqual(calls,{"14":{"5":self.now},**{str(i):None for i in range(31,41)}})
+
+    async def test_late_calendar_rate_limit_stops_after_earlier_matches(self):
+        self.calendar.side_effect = [{"2":{"5":self.now}},elearning.RateLimited("request_failed","429")]
+        entries,reports = await overview.assignment_source(*self.args,saved_session=True)
+        self.assertEqual((entries,reports[0].status,self.calendar.await_count),([],"request_failed",2))
+        self.read.assert_not_awaited()
+
+    async def test_completed_empty_calendar_does_not_read_any_course(self):
+        self.calendar.side_effect = [{},{},{},{}]
+        entries,reports = await overview.assignment_source(*self.args,saved_session=True)
+        self.assertEqual((entries,reports[0].status,self.calendar.await_count),([],"empty",4))
+        self.read.assert_not_awaited()
+
     async def test_login_and_throttle_do_not_fan_out(self):
         for err in [elearning.login_required(), elearning.RateLimited("request_failed", "429")]:
             self.calendar.side_effect = err

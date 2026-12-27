@@ -29,6 +29,7 @@ IDENTIFIER = re.compile(r"[1-9][0-9]{0,17}\Z")
 NEXT_LINK = re.compile(r'<([^>]+)>;\s*rel="?next"?(?:\s*[,;]|\s*$)', re.I)
 MATERIAL_LINK = re.compile(r"/(?:courses/([1-9][0-9]{0,17})/)?files/([1-9][0-9]{0,17})(?:/(?:preview|download))?/?\Z")
 ANNOUNCEMENT_BUDGET = 4
+CALENDAR_BATCH = 10
 PDF_STORAGE_HOST = "elearning.obs.fudan.edu.cn"
 PDF_MAX_BYTES = 5 * 1024 * 1024
 PDF_PAGE_CHARS = 4000
@@ -190,8 +191,8 @@ async def calendar_assignment_courses(request, course_ids, start, end):
     found = {}
     # Canvas accepts at most ten contexts. Pad date-only filters for the
     # site's calendar timezone and apply the Beijing date filter locally.
-    for offset in range(0, len(course_ids), 10):
-        batch = set(course_ids[offset:offset + 10])
+    for offset in range(0, len(course_ids), CALENDAR_BATCH):
+        batch = set(course_ids[offset:offset + CALENDAR_BATCH])
         params = [
             ("type", "assignment"),
             ("start_date", (start - timedelta(days=1)).isoformat()),

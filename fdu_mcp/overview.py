@@ -146,16 +146,21 @@ async def deadlines(context, root, start, end, *, saved_session=False, keyword=N
     candidates = {}
     narrow = keyword and matched and end - start < timedelta(days=7)
     if saved_session and (matched >= 3 or narrow):
+        checked = 0
         try:
             async with asyncio.timeout_at(min(deadline, loop.time() + CALENDAR_BUDGET)):
-                candidates = await elearning.calendar_assignment_courses(
-                    context.request, [course.course_id for course in selected], start, end,
-                )
-            selected = [course for course in selected if course.course_id in candidates]
+                size = elearning.CALENDAR_BATCH
+                for offset in range(0, matched, size):
+                    batch = [course.course_id for course in selected[offset:offset + size]]
+                    candidates.update(await elearning.calendar_assignment_courses(
+                        context.request, batch, start, end))
+                    checked += len(batch)
         except FAILURES as error:
             if _stop_courses(error):
                 raise
-            # The per-course Assignments API also works on sites without the calendar API.
+        # Never infer absence from an incomplete group, or re-read verified empty courses.
+        selected = [course for i, course in enumerate(selected)
+                    if i >= checked or course.course_id in candidates]
 
     # Keep the number of tasks independent of the number of courses.
     pending = iter(enumerate(selected))
