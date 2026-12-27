@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from fdu_mcp import overview, parsers, performance, services
+from fdu_mcp import course_index, overview, parsers, performance, services
 
 
 class QueryReuse(unittest.IsolatedAsyncioTestCase):
@@ -20,8 +20,8 @@ class QueryReuse(unittest.IsolatedAsyncioTestCase):
 
     async def test_course_index_expires_and_isolates_sessions(self):
         ctx = SimpleNamespace(request=None, course_key="a")
-        courses = SimpleNamespace(status="ok", items=[SimpleNamespace(title="math", course_code="01")])
-        with patch.object(overview, "_course_index", None), \
+        courses = SimpleNamespace(status="ok", items=[SimpleNamespace(course_id="1", title="math", course_code="01")])
+        with patch.object(course_index, "_entry", None), \
                 patch.object(overview.elearning, "read", AsyncMock(return_value=courses)) as read:
             for key, keyword, count in (("a", None, 1), ("a", "math", 1), ("a", "new", 2),
                                         ("b", None, 3), (None, None, 4)):
@@ -29,7 +29,7 @@ class QueryReuse(unittest.IsolatedAsyncioTestCase):
                 await overview._ddl_courses(ctx, None, keyword)
                 self.assertEqual(read.await_count, count)
             ctx.course_key = "b"
-            overview._course_index = ("b", 0, courses)
+            course_index._entry = ("b", 0, courses)
             await overview._ddl_courses(ctx, None, None)
             self.assertEqual(read.await_count, 5)
 

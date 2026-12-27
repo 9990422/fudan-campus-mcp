@@ -230,6 +230,9 @@ async def fudan_elearning_courses(keyword: ForumKeyword | None = None) -> elearn
 
 
 async def _resolve_course(course_name):
+    cached = elearning.existing_course(course_name)
+    if cached is not None:
+        return cached
     matches = await fudan_elearning_courses(keyword=course_name)
     if matches.status != "ok" or not matches.items:
         return matches

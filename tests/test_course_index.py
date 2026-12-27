@@ -1,0 +1,90 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+from fdu_mcp import __main__ as app, browser, course_index, elearning, live, overview, runtime
+
+
+class CourseIndexTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.root / elearning.SESSION_FILE
+        self.cookies = [dict(name="session", value="fixture", domain=elearning.HOST, expires=-1)]
+        self.path.write_text(json.dumps({"cookies": self.cookies}), encoding="utf-8")
+        self.enterContext(patch.object(browser, "state_dir", return_value=self.root))
+        self.enterContext(patch.object(course_index, "_entry", None))
+        self.enterContext(patch.object(live, "relay", return_value=None))
+        self.addCleanup(runtime.managed.reset, runtime.managed.set(True))
+        self.addCleanup(runtime.elearning_fast.reset, runtime.elearning_fast.set(AsyncMock()))
+        self.key = course_index.key(self.root, self.path.read_bytes())
+        self.courses = [elearning.Item(id=str(i), course_id=str(i), title=name, course_code=f"LAB{i}",
+                                       url="https://example.org", excerpt="private")
+                        for i, name in enumerate(["数学分析", "数学实验"], start=1)]
+
+    def test_only_minimal_fields_and_bounded_size(self):
+        course_index.remember(self.key, self.courses)
+        self.assertEqual(course_index.lookup(self.key)[0], ("1", "数学分析", "LAB1"))
+        self.assertNotIn("private", repr(course_index._entry))
+        for too_large in [self.courses * 65, [self.courses[0].model_copy(update={"title": "a" * 32769})]]:
+            course_index.remember(self.key, too_large)
+            self.assertFalse(course_index.lookup(self.key))
+
+    async def test_ddl_to_two_live_reads_and_rotation(self):
+        ctx = SimpleNamespace(course_key=self.key, request=None)
+        client = AsyncMock()
+        rotated = [dict(self.cookies[0], value="fresh")]
+        client.storage_state.return_value = {"cookies": rotated}
+        catalog = elearning.Result(status="ok", message="", items=self.courses)
+        live_result = elearning.Result(status="ok", message="", items=[])
+        with patch.object(elearning.http_session, "new_context", return_value=client), \
+                patch.object(elearning, "read", side_effect=[catalog, live_result, live_result]) as read:
+            await overview._ddl_courses(ctx, None, None)
+            before = course_index._entry[1]
+            await app.fudan_elearning_course_updates(course_name="lab１")
+            await app.fudan_elearning_assignment_detail(course_name="实验", assignment_id="9")
+            self.assertEqual(course_index._entry[1], before)
+            self.assertFalse(course_index.lookup(self.key))
+            self.assertEqual([(c.args[1].course_id, c.args[1].operation) for c in read.await_args_list[1:]],
+                             [("1", "updates"), ("2", "assignment_detail")])
+            self.assertEqual(read.await_count, 3)
+
+    async def test_filtered_list_keeps_full_index_but_explicit_queries_stay_live(self):
+        client = AsyncMock()
+        client.storage_state.return_value = {"cookies": self.cookies}
+        with patch.object(elearning.http_session, "new_context", return_value=client), \
+                patch.object(elearning, "read", side_effect=[
+                    elearning.Result(status="ok", message="", items=self.courses),
+                    elearning.Result(status="empty", message="", items=[])]) as read:
+            listed = await app.fudan_elearning_courses(keyword="实验")
+            self.assertEqual(len(listed.items), 1)
+            self.assertEqual(elearning.existing_course("分析"), "1")
+            self.assertEqual(len(await overview._ddl_courses(SimpleNamespace(course_key=self.key), None, None)), 2)
+            await app.fudan_elearning_courses()
+            self.assertEqual(read.await_count, 2)
+            self.assertIsNone(elearning.existing_course("分析"))
+
+    async def test_ambiguous_unsupported_or_expired_is_never_guessed(self):
+        course_index.remember(self.key, self.courses)
+        self.assertIsNone(elearning.existing_course("数学"))
+        self.assertIsNone(elearning.existing_course("unknown"))
+        meta = self.root / live.SOCKET_NAME
+        meta.touch()
+        self.assertIsNone(elearning.existing_course("LAB1"))
+        meta.unlink()
+        self.path.write_bytes(b"{}")
+        self.assertIsNone(elearning.existing_course("LAB1"))
+        with patch.object(course_index, "monotonic", return_value=course_index._entry[1]):
+            self.assertFalse(course_index.lookup(self.key))
+
+    async def test_concurrent_replacement_does_not_seed_index(self):
+        async def read(*args):
+            self.path.write_bytes(b"{}")
+            return elearning.Result(status="ok", message="", items=self.courses)
+        with patch.object(elearning.http_session, "new_context", return_value=AsyncMock()), \
+                patch.object(elearning, "read", side_effect=read):
+            result = await app.fudan_elearning_courses()
+        self.assertEqual(result.status, "login_required")
+        self.assertIsNone(course_index._entry)

@@ -1,0 +1,65 @@
+"""One process-local, snapshot-bound directory. No content, grades or credentials."""
+from hashlib import sha256
+from time import monotonic
+from typing import NamedTuple
+import unicodedata
+
+from . import runtime
+
+TTL = 90
+MAX_COURSES = 128
+MAX_CHARS = 32768
+
+
+class Course(NamedTuple):
+    course_id: str
+    title: str
+    course_code: str | None
+
+
+_entry = None
+
+
+def matches(keyword, *values):
+    def normalize(text):
+        return unicodedata.normalize("NFKC", text or "").casefold().strip()
+    key = normalize(keyword)
+    return any(key in normalize(value) for value in values)
+
+
+def key(root, snapshot):
+    if runtime.managed.get():
+        return root, sha256(snapshot).digest()
+
+
+def forget(owner):
+    global _entry
+    if _entry and _entry[0] == owner:
+        _entry = None
+
+
+def remember(owner, items):
+    global _entry
+    if owner is None:
+        return
+    forget(owner)
+    if not items or len(items) > MAX_COURSES:
+        return
+    refs = tuple(Course(c.course_id, c.title, c.course_code) for c in items)
+    if sum(len(c.title) + len(c.course_code or "") for c in refs) <= MAX_CHARS:
+        _entry = owner, monotonic() + TTL, refs
+
+
+def rotate(previous, current):
+    global _entry
+    if _entry and _entry[0] == previous and current:
+        _entry = (current, *_entry[1:])
+
+
+def lookup(owner):
+    global _entry
+    if _entry and monotonic() >= _entry[1]:
+        _entry = None
+    if _entry and _entry[0] == owner:
+        return _entry[2]
+    return ()

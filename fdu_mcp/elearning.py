@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel
 from .schema import SharedResult
 
-from . import browser, credentials, http_session, live, runtime
+from . import browser, course_index, credentials, http_session, live, runtime
 from .forum_vpn import save_private_json
 from .parsers import SourceError, SourceReport, Status, TZ, changed
 
@@ -643,6 +643,35 @@ def canvas_cookies(cookies):
             if isinstance(cookie, dict) and str(cookie.get("domain", "")).lstrip(".") == HOST]
 
 
+def rotate_snapshot(path, owner, cookies):
+    """Caller has verified a live response and holds the profile lock."""
+    state = {"cookies": cookies, "origins": []}
+    save_private_json(path, state)
+    if owner is not None:
+        course_index.rotate(owner, course_index.key(path.parent, json.dumps(state).encode()))
+
+
+def existing_course(name):
+    if not runtime.managed.get():
+        return None
+    root = browser.state_dir()
+    if (root / live.SOCKET_NAME).exists() or (root / live.TCP_META_NAME).exists():
+        return None
+    try:
+        snapshot = (root / SESSION_FILE).read_bytes()
+    except OSError:
+        return None
+    courses = course_index.lookup(course_index.key(root, snapshot))
+    matches = [c.course_id for c in courses if course_index.matches(name, c.title, c.course_code)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _index_result(owner, operation, result):
+    if operation.operation == "courses":
+        complete = result.status == "ok" and not result.truncated
+        course_index.remember(owner, result.items if complete else None)
+
+
 async def save_session(context, root):
     cookies = canvas_cookies(await context.cookies(ORIGIN))
     if cookies:
@@ -718,22 +747,26 @@ async def query(operation):
                 except (OSError, ValueError, TypeError, KeyError):
                     cookies = []
                 if cookies:
+                    owner = course_index.key(root, original)
                     client = await http_session.new_context(
                         storage_state={"cookies": cookies, "origins": []}, scope=("elearning", root))
                     try:
                         result = await read(client, operation)
                         if not path.exists() or path.read_bytes() != original:
+                            course_index.forget(owner)
                             return Result(status="login_required", message="会话已更换，请重新查询。")
+                        _index_result(owner, operation, result)
                         updated = canvas_cookies((await client.storage_state())["cookies"])
                         if updated and updated != cookies:
                             with suppress(browser.ProfileBusy):
                                 with browser.profile_lock():
                                     if path.exists() and path.read_bytes() == original:
-                                        save_private_json(path, {"cookies": updated, "origins": []})
+                                        rotate_snapshot(path, owner, updated)
                         return result
                     except SourceError as error:
                         if error.status != "login_required":
                             raise
+                        course_index.forget(owner)
                     finally:
                         await client.dispose()
                 # Authentication and cookie writes must re-enter the exclusive lane.
@@ -746,21 +779,25 @@ async def query(operation):
                     path.unlink(missing_ok=True)
                 if path.exists():
                     try:
-                        snapshot = json.loads(path.read_text(encoding="utf-8"))
+                        original = path.read_bytes()
+                        owner = course_index.key(root, original)
+                        snapshot = json.loads(original)
                         state = {"cookies": canvas_cookies(snapshot["cookies"]), "origins": []}
                         request = await http_session.new_context(storage_state=state, scope=("elearning", root))
                         try:
                             result = await read(request, operation)
+                            _index_result(owner, operation, result)
                             state = await request.storage_state()
                             updated = canvas_cookies(state["cookies"])
                             if updated and updated != snapshot.get("cookies"):
-                                save_private_json(path, {"cookies": updated, "origins": []})
+                                rotate_snapshot(path, owner, updated)
                             return result
                         finally:
                             await request.dispose()
                     except SourceError as error:
                         if error.status != "login_required":
                             raise
+                        course_index.forget(owner)
                         path.unlink(missing_ok=True)
                 async with browser.browser(root) as context:
                     return await in_browser(context, root, operation)
