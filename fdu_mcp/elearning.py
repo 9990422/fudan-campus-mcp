@@ -160,10 +160,10 @@ async def fetch_json(request, url):
         await response.dispose()
 
 
-async def rows(request, path, params):
+async def iter_rows(request, path, params):
+    """Validate and release one page at a time, with no lookahead requests."""
     url = f"{ORIGIN}{path}?{urlencode([*params, ('per_page', 100)])}"
     seen = set()
-    result = []
     for _ in range(15):
         if not trusted(url, path) or url in seen:
             raise changed("eLearning 返回了异常分页链接。")
@@ -171,12 +171,18 @@ async def rows(request, path, params):
         payload, links = await fetch_json(request, url)
         if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
             raise changed("eLearning 未返回预期的列表。")
-        result.extend(payload)
+        for row in payload:
+            yield row
+        del payload
         next_link = NEXT_LINK.search(links)
         if not next_link:
-            return result
+            return
         url = urljoin(url, next_link[1])
     raise SourceError("request_failed", "eLearning 查询超过可读取的分页数。")
+
+
+async def rows(request, path, params):
+    return [row async for row in iter_rows(request, path, params)]
 
 
 async def calendar_assignment_courses(request, course_ids, start, end):
@@ -531,7 +537,7 @@ async def assignment_detail(request, operation):
         if not key:
             raise SourceError("invalid_input", "请提供非空作业标题。")
         matches = []
-        for row in await rows(request, f"/api/v1/courses/{course}/assignments", [("include[]", "submission")]):
+        async for row in iter_rows(request, f"/api/v1/courses/{course}/assignments", [("include[]", "submission")]):
             item = parse_item(row, "assignments", course)
             if key in normalize(item.title):
                 matches.append(item)

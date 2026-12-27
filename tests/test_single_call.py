@@ -75,6 +75,36 @@ class SingleCallTests(IsolatedAsyncioTestCase):
             self.assertEqual(result.status, "invalid_input")
             self.assertEqual(result.items, courses)
 
+    async def test_no_prefetch_past_ninth_title_match(self):
+        op = live.ElearningQuery(source="elearning", operation="assignment_detail", course_id="1", keyword="quiz")
+        first = [{"id":i,"name":"Quiz"} for i in range(1,9)]
+        second = [{"id":9,"name":"Ｑuiz"}]
+        with patch.object(el,"fetch_json",side_effect=[
+                (first,'<?page=2>; rel="next"'),(second,'<?page=3>; rel="next"')]) as fetch:
+            result = await el.read(None,op)
+            self.assertEqual((result.status,result.truncated,fetch.await_count),("invalid_input",True,2))
+            self.assertEqual([item.id for item in result.items],list(map(str,range(1,9))))
+
+    async def test_single_title_checks_all_pages_before_detail(self):
+        op = live.ElearningQuery(source="elearning", operation="assignment_detail", course_id="1", keyword="quiz")
+        row = {"id":1,"name":"Quiz"}
+        first = ([row],'<?page=2>; rel="next"')
+        with patch.object(el,"fetch_json",side_effect=[first,([{"id":2,"name":"other"}],""),(row,"")]) as fetch:
+            result = await el.read(None,op)
+            self.assertEqual((result.status,fetch.await_count),("ok",3))
+            self.assertIn("/assignments/1?",fetch.await_args.args[1])
+        with patch.object(el,"fetch_json",side_effect=[first,([{"id":2,"name":"quiz"}],"")]) as fetch:
+            result = await el.read(None,op)
+            self.assertEqual((result.status,len(result.items),fetch.await_count),("invalid_input",2,2))
+
+    async def test_title_ambiguity_does_not_hide_invalid_page_shape(self):
+        op = live.ElearningQuery(source="elearning", operation="assignment_detail", course_id="1", keyword="quiz")
+        rows = [{"id":i,"name":"Quiz"} for i in range(1,10)] + [None]
+        with patch.object(el,"fetch_json",return_value=(rows,"")):
+            with self.assertRaises(parsers.SourceError) as err:
+                await el.read(None,op)
+            self.assertEqual(err.exception.status,"structure_changed")
+
     async def test_no_silent_first_match_or_cross_course(self):
         op = live.ElearningQuery(source="elearning", operation="assignment_detail", course_id="1", keyword="quiz")
         rows = [{"id": i, "name":"Quiz"} for i in range(1, 11)]
