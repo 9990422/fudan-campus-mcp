@@ -120,6 +120,11 @@ async def _ddl_courses(context, operation, keyword):
     return courses.items or ()
 
 
+def _stop_courses(error):
+    return isinstance(error, elearning.RateLimited) or (
+        isinstance(error, p.SourceError) and error.status == "login_required")
+
+
 async def deadlines(context, root, start, end, *, saved_session=False, keyword=None):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ASSIGNMENT_BUDGET
@@ -145,41 +150,60 @@ async def deadlines(context, root, start, end, *, saved_session=False, keyword=N
                     context.request, [course.course_id for course in selected], start, end,
                 )
             selected = [course for course in selected if course.course_id in candidates]
-        except FAILURES:
+        except FAILURES as error:
+            if _stop_courses(error):
+                raise
             # The per-course Assignments API also works on sites without the calendar API.
-            pass
 
-    limit = asyncio.Semaphore(4)
+    # Keep the number of tasks independent of the number of courses.
+    pending = iter(enumerate(selected))
+    results = [None] * len(selected)
+    stopped = None
 
-    async def course_deadlines(course):
-        async with limit:
+    async def worker():
+        nonlocal stopped
+        for index, course in pending:
+            if stopped or loop.time() >= deadline:
+                break
             try:
                 operation = live.ElearningQuery(source="elearning", operation="assignments", course_id=course.course_id)
                 async with asyncio.timeout(8):
                     assignments = await elearning.deadline_items(
                         context.request, operation, candidates.get(course.course_id))
-                return [Entry(category="作业截止", title=item.title, source=ASSIGNMENTS,
-                              course=course.title, course_code=course.course_code, date=item.due_at.date(),
-                              due_at=item.due_at, source_url=item.url,
-                              course_id=course.course_id, assignment_id=getattr(item, "id", None),
-                              submission_status=item.submission_status)
-                        for item in assignments if item.due_at and start <= item.due_at.date() <= end], None
+                entries = [
+                    Entry(category="作业截止", title=item.title, source=ASSIGNMENTS,
+                          course=course.title, course_code=course.course_code, date=item.due_at.date(),
+                          due_at=item.due_at, source_url=item.url,
+                          course_id=course.course_id, assignment_id=getattr(item, "id", None),
+                          submission_status=item.submission_status)
+                    for item in assignments if item.due_at and start <= item.due_at.date() <= end
+                ]
+                results[index] = entries, None
             except FAILURES as error:
-                return [], report(f"{ASSIGNMENTS} · {course.title}", error=error)
+                results[index] = [], report(f"{ASSIGNMENTS} · {course.title}", error=error)
+                if _stop_courses(error):
+                    if stopped is None or isinstance(error, elearning.RateLimited):
+                        stopped = error
+                    break
 
-    tasks = {asyncio.create_task(course_deadlines(course)): course for course in selected}
-    if not tasks:
+    if not selected:
         return [], []
+    tasks = [asyncio.create_task(worker()) for _ in range(min(4, len(selected)))]
     try:
-        completed, pending = await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()))
-        results = [task.result() for task in tasks if task in completed]
-        results.extend(([], report(f"{ASSIGNMENTS} · {tasks[task].title}", error=TimeoutError()))
-                       for task in tasks if task in pending)
+        completed, _ = await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()),
+                                          return_when=asyncio.FIRST_EXCEPTION)
+        for task in completed:
+            task.result()
     finally:
         for task in tasks:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+    if stopped and not any(row and row[1] is None for row in results):
+        raise stopped
+    for i, row in enumerate(results):
+        if row is None:
+            results[i] = [], report(f"{ASSIGNMENTS} · {selected[i].title}", error=stopped or TimeoutError())
     return ([entry for entries, _ in results for entry in entries],
             [error for _, error in results if error is not None])
 
@@ -276,7 +300,7 @@ async def assignment_source(context, root, start, end, *, saved_session=False, k
     try:
         entries, failures = await deadlines(context, root, start, end, saved_session=saved_session, keyword=keyword)
         summary = report(ASSIGNMENTS, entries=entries) if not failures else p.SourceReport(
-            source=ASSIGNMENTS, status="request_failed", message="部分课程的作业读取失败。")
+            source=ASSIGNMENTS, status="request_failed", message=f"有 {len(failures)} 门课的作业未完整读取。")
         return entries, [summary, *failures]
     except FAILURES as error:
         return [], [report(ASSIGNMENTS, error=error)]

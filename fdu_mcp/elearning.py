@@ -88,6 +88,14 @@ class Result(SharedResult):
     file_pages: list[FilePage] | None = None
 
 
+class AccessDenied(SourceError):
+    """Explicit denial is not a signal to retry with different parameters."""
+
+
+class RateLimited(SourceError):
+    """Do not start more course requests after the server throttles this query."""
+
+
 def login_required():
     return SourceError("login_required", "需要重新登录复旦 eLearning。若学校要求人工验证，请在 RN 专用浏览器完成。")
 
@@ -130,11 +138,15 @@ async def fetch_json(request, url):
             with suppress(ValueError):
                 data = await response.json()
                 if _is_permission_denied_401(data):
-                    raise SourceError("unsupported", "该课程未向当前账号开放此内容。")
+                    raise AccessDenied("unsupported", "该课程未向当前账号开放此内容。")
             raise login_required()
+        if status == 429:
+            raise RateLimited("request_failed", "eLearning 正在限流（HTTP 429），请稍后再查。")
+        if status == 403:
+            raise AccessDenied("unsupported", "该课程或接口对当前账号不可用。")
         if status in {400, 422} and "assignment_ids%5B%5D=" in url:
             raise SourceError("unsupported", "该课程不支持按作业编号筛选。")
-        if status in {403, 404}:
+        if status == 404:
             raise SourceError("unsupported", "该课程或接口对当前账号不可用。")
         if status != 200:
             raise SourceError("request_failed", f"eLearning 返回 HTTP {status}。")
@@ -215,7 +227,7 @@ async def deadline_items(request, operation, expected):
                 if len(actual) == len(items) and all(actual.get(k) == v for k, v in expected.items()):
                     return items
         except SourceError as error:
-            if error.status not in {"unsupported", "structure_changed"}:
+            if isinstance(error, AccessDenied) or error.status not in {"unsupported", "structure_changed"}:
                 raise
     result = await read(request, operation)
     return result.items or []
@@ -683,7 +695,7 @@ async def _read_saved(request, owner, operation):
             try:
                 detail = await read(request, direct)
             except SourceError as error:
-                if error.status != "unsupported":
+                if isinstance(error, AccessDenied) or error.status != "unsupported":
                     raise
             else:
                 if detail.items and detail.items[0].title == title:
