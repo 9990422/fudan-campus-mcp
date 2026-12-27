@@ -366,14 +366,21 @@ async def assignments_result(root, request, context=None):
             async with runtime.wait_budget():
                 await gate()
             with browser.profile_lock() as locked:
-                async with browser.browser(locked) as active:
-                    found = await assignment_source(active, locked, start, end, **assignment_options(request))
+                found = await _recover_assignments(locked, start, end, request)
         elif context is None:
-            async with browser.browser(root) as active:
-                found = await assignment_source(active, root, start, end, **assignment_options(request))
+            found = await _recover_assignments(root, start, end, request)
         else:
             found = await assignment_source(context, root, start, end, **assignment_options(request))
     return assemble(start, end, *found)
+
+
+async def _recover_assignments(root, start, end, request):
+    """The caller already holds the profile lock. Never rerun successful academic reads."""
+    try:
+        async with browser.browser(root) as context:
+            return await assignment_source(context, root, start, end, **assignment_options(request))
+    except FAILURES as error:
+        return [], [report(ASSIGNMENTS, error=error)]
 
 
 async def read(context, root, request, *, api_only=False, saved=None):
@@ -389,13 +396,14 @@ async def read(context, root, request, *, api_only=False, saved=None):
             if exam_args is not None and not auth_required else None
         )
         assignments = await saved_assignments
-        if assignments is None and not api_only:
-            assignments = await assignment_source(context, root, start, end, **assignment_options(request))
+        if assignments is None and not auth_required:
+            if api_only:
+                assignments = await _recover_assignments(root, start, end, request)
+            else:
+                assignments = await assignment_source(context, root, start, end, **assignment_options(request))
     if auth_required:
         # Let the shared portal path renew only the teaching-system session.
         return assemble(start, end, [], reports).model_copy(update={"status": "login_required"})
-    if assignments is None:
-        raise services.BrowserNeeded()
     results = [assignments]
     if supplement is not None:
         results.append(supplement.result())
@@ -423,6 +431,15 @@ async def query(request):
 
             try:
                 return await services.read_with_jwgl_session(root, request, read_agenda)
+            except FAILURES as error:
+                # A portal failure must not invalidate a separately verified Canvas result.
+                found = await saved
+                if found is None:
+                    found = [], [report(ASSIGNMENTS, error=p.SourceError(
+                        "login_required", "未能通过已保存的 eLearning 会话读取作业，请单独查询 DDL。"))]
+                entries, summaries = found
+                reports = [report(source, error=error) for source in (p.COURSES, p.EXAMS)]
+                return assemble(start, end, entries, [*reports, *summaries])
             finally:
                 if not saved.done():
                     saved.cancel()
