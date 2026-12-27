@@ -267,6 +267,7 @@ async def assignment_source(context, root, start, end, *, saved_session=False, k
 
 
 async def saved_assignment_source(root, start, end, *, keyword=None):
+    global _course_index
     snapshot = root / elearning.SESSION_FILE
     try:
         original = snapshot.read_bytes()
@@ -293,7 +294,12 @@ async def saved_assignment_source(root, start, end, *, keyword=None):
                 updated = elearning.canvas_cookies(state["cookies"])
                 if updated and updated != cookies:
                     with suppress(OSError):
-                        elearning.save_private_json(snapshot, {"cookies": updated, "origins": []})
+                        rotated = {"cookies": updated, "origins": []}
+                        elearning.save_private_json(snapshot, rotated)
+                        # Only follow a rotation issued by this successful request.
+                        if key and _course_index and _course_index[0] == key:
+                            digest = hashlib.sha256(json.dumps(rotated).encode()).digest()
+                            _course_index = ((root, digest), *_course_index[1:])
             return entries, reports
         finally:
             await request.dispose()
