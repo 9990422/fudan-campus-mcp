@@ -11,6 +11,7 @@ from . import parsers
 LOW_MIB = 240
 CRITICAL_MIB = 160
 managed = ContextVar("mcp_managed", default=False)
+refreshing = ContextVar("mcp_refreshing", default=False)
 elearning_fast = ContextVar("elearning_fast", default=None)
 
 

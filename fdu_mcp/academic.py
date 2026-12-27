@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel
 from .schema import SharedResult
 
-from . import browser, live, parsers, services
+from . import browser, live, parsers, runtime, services
 
 SEARCH = "/student/for-std/lesson-search"
 NUMBER = re.compile(r"[1-9][0-9]{0,17}\Z")
@@ -312,7 +312,9 @@ async def read(context, root, request, *, api_only=False):
                           message="已读取课表中有排课的课程。", semester_id=sid,
                           selected_courses=courses, fetched_at=datetime.now(parsers.TZ))
         endpoint = base + SEARCH
-        if request.operation != "syllabus":
+        default_catalog = (request.operation == "lessons" and request.semester_id is None
+                           and not runtime.refreshing.get())
+        if request.operation != "syllabus" and not default_catalog:
             terms = await services.timetable_terms(context, page, base, root=root, seed=False)
         if request.operation == "week":
             day = date.fromisoformat(request.day) if request.day else datetime.now(parsers.TZ).date()
@@ -320,14 +322,17 @@ async def read(context, root, request, *, api_only=False):
         if request.operation == "semesters":
             return semester_result(*terms, datetime.now(parsers.TZ))
         if request.operation == "lessons":
-            default, entries = terms
-            current, _ = parsers.resolve_semester(default, entries)
-            sid = current
-            if request.semester_id:
-                sid, _ = parsers.resolve_semester(default, entries, request.semester_id)
-            course_url = base + browser.TIMETABLE_PATH
-            raw = await browser.get_body(context, f"{course_url}/semester/{current}/print-data", course_url)
-            ident = parsers.student_id(parsers.student_table(raw))
+            if default_catalog:
+                table, sid, _ = await services.timetable_data(context, page, base, root=root)
+            else:
+                current, _ = parsers.resolve_semester(*terms)
+                sid = current
+                if request.semester_id:
+                    sid, _ = parsers.resolve_semester(*terms, request.semester_id)
+                course_url = base + browser.TIMETABLE_PATH
+                raw = await browser.get_body(context, f"{course_url}/semester/{current}/print-data", course_url)
+                table = parsers.student_table(raw)
+            ident = parsers.student_id(table)
             query = urlencode({"queryPage__": f"{request.page},{request.size}", "courseNameZhLike": request.keyword})
             body = await browser.get_body(context, f"{endpoint}/semester/{sid}/search/{ident}?{query}", endpoint, xhr=True)
             lessons, (index, pages, total) = parse_catalog(body)

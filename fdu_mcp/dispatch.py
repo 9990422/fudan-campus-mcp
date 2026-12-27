@@ -243,7 +243,7 @@ class CampusMCP(FastMCP):
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
-        return Health(status="ok", version="0.2.27", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status="ok", version="0.2.28", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)
@@ -372,7 +372,11 @@ class CampusMCP(FastMCP):
             hit = await lookup()
             if hit:
                 return hit
-            result = await self._invoke(name, arguments, tool, queued_at=started)
+            token = runtime.refreshing.set(refresh)
+            try:
+                result = await self._invoke(name, arguments, tool, queued_at=started)
+            finally:
+                runtime.refreshing.reset(token)
             if scope and isinstance(result, tuple):
                 blocks, data = result
                 status = data.get("status")

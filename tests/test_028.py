@@ -136,6 +136,45 @@ class TermCacheTests(IsolatedAsyncioTestCase):
             self.assertEqual(terms.await_count, 3)
         self.assertNotIn(b"studentTableVms", (self.root / public_cache.DATABASE).read_bytes())
 
+    async def test_catalog_uses_current_term_only_and_refresh_rechecks(self):
+        services._seed_terms(self.root,self.scope,self.terms,self.now)
+        await app.server.prepare(serving=True)
+        self.addAsyncCleanup(app.server.prepare)
+        name = "fudan_jw_lessons"
+        calls = []
+
+        async def direct(request):
+            calls.append(runtime.refreshing.get())
+            return await academic.read(SimpleNamespace(), self.root, request, api_only=True)
+
+        async def http(_, url, *args, **kwargs):
+            if "print-data" in url:
+                return '{"studentTableVms":[{"id":11}]}'
+            return "catalog"
+
+        with patch.object(academic, "query", side_effect=direct), \
+                patch.object(services, "timetable_terms", return_value=self.terms) as terms, \
+                patch.object(browser,"get_body",side_effect=http) as get, \
+                patch.object(academic,"parse_catalog",return_value=([],(1,1,0))):
+            for options,count in [({},0),({"refresh":True},1),({"semester_id":"7"},2)]:
+                _, result = await app.server.call_tool(name, {"keyword":"example",**options})
+                self.assertEqual(result["status"],"empty")
+                self.assertEqual(terms.await_count,count)
+                self.assertIn("/semester/7/search/11?",get.await_args.args[1])
+            self.assertEqual(calls,[False,True,False])
+            self.assertEqual(get.await_count,6)
+            self.assertFalse(runtime.refreshing.get())
+        self.assertNotIn(b"studentTableVms",(self.root/public_cache.DATABASE).read_bytes())
+
+    async def test_unlisted_catalog_term_rejected_before_student_lookup(self):
+        services._seed_terms(self.root,self.scope,self.terms,self.now)
+        self.addCleanup(runtime.managed.reset,runtime.managed.set(True))
+        req = live.AcademicQuery(source="academic",operation="lessons",keyword="test",semester_id="101")
+        with patch.object(services,"timetable_terms",return_value=self.terms), \
+                patch.object(browser,"get_body",side_effect=AssertionError):
+            result = await academic.read(SimpleNamespace(),self.root,req,api_only=True)
+            self.assertEqual(result.status,"invalid_input")
+
     def test_uncertain_or_stale_metadata_is_ignored(self):
         result = academic.semester_result(*self.terms, self.now)
         body = result.model_dump(mode="json")
