@@ -104,7 +104,7 @@ async def fudan_school_notices(
     refresh: StrictBool = False,
 ) -> school_notices.ListResult:
     """查院系或部门公告。已知来源直接传 source，省略则列来源。refresh=true 强刷。"""
-    return await school_notices.query_list(source=source, keyword=keyword, limit=limit)
+    return await school_notices.query_list(source=source, keyword=keyword, limit=limit, refresh=refresh)
 
 
 @server.tool(annotations=READ_ONLY)

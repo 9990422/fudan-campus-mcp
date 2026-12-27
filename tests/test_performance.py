@@ -136,6 +136,38 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
             fetch.assert_awaited_once()
             self.assertEqual(fetch.await_args.args[1], notices.INDEX+"list.htm")
 
+    async def test_department_aliases_share_index_but_sources_do_not(self):
+        from fdu_mcp import school_notices as sn
+        name = "fudan_school_notices"
+        index = sn.Index(fetched_at=self.page.fetched_at, items=[
+            sn.NoticeItem(title=title,url="https://gs.fudan.edu.cn/"+str(i))
+            for i,title in enumerate(("第一份通知","第二份通知"))])
+        with patch.object(sn, "_load_index", return_value=index) as fetch:
+            _, first = await self.server.call_tool(name, {"source":"gs","limit":1})
+            await self.server.prepare(serving=True)
+            _, second = await self.server.call_tool(name, {"source":"研院","keyword":"第二"})
+            self.assertEqual(len(first["items"]),1)
+            self.assertEqual(second["items"][0]["title"],"第二份通知")
+            self.assertEqual(fetch.await_count,1)
+            await self.server.call_tool(name, {"source":"研究生院","refresh":True})
+            await self.server.call_tool(name, {"source":"fit"})
+            self.assertEqual([c.args[0].id for c in fetch.await_args_list],["gs","gs","fit"])
+            self.assertEqual(public_cache.count(self.root),2)
+
+    async def test_failed_department_refresh_preserves_public_index(self):
+        from fdu_mcp import school_notices as sn
+        name = "fudan_school_notices"
+        index = sn.Index(fetched_at=self.page.fetched_at,items=[sn.NoticeItem(
+            title="通知公告",url="https://gs.fudan.edu.cn/test")])
+        with patch.object(sn, "_load_index", side_effect=[index,httpx.ReadTimeout("timeout")]) as fetch:
+            await self.server.call_tool(name,{"source":"gs"})
+            _, fail = await self.server.call_tool(name,{"source":"gs","refresh":True})
+            self.assertEqual(fail["status"],"request_failed")
+            _, after = await self.server.call_tool(name,{"source":"研院","keyword":"test-private"})
+            self.assertEqual(after["status"],"empty")
+            self.assertEqual(fetch.await_count,2)
+            self.assertNotIn(b"test-private",(self.root/public_cache.DATABASE).read_bytes())
+
     def test_rolling_failures(self):
         b = runtime.Backoff()
         with patch.object(runtime,"monotonic") as now:

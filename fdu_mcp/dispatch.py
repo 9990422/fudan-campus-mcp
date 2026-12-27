@@ -243,7 +243,7 @@ class CampusMCP(FastMCP):
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
-        return Health(status="ok", version="0.2.25", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status="ok", version="0.2.26", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)
@@ -316,7 +316,8 @@ class CampusMCP(FastMCP):
         future = asyncio.get_running_loop().create_future()
         self._pending[flight] = future
         try:
-            if name == "fudan_jw_notices":
+            if name == "fudan_jw_notices" or (
+                    name == "fudan_school_notices" and (arguments or {}).get("source") is not None):
                 # Cache public pages independently of user-entered filters.
                 result = await self._invoke(name, dict(arguments or {}, refresh=refresh), tool)
             elif self._serving and name in public_cache.TTL:
