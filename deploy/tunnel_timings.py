@@ -19,20 +19,23 @@ def snapshot(metrics):
         if not line.startswith((PREFIX + "sum{", PREFIX + "count{")):
             continue
         labels, value = line.rsplit(" ", 1)
-        tags = dict(re.findall(r'(?:\{|,)(request_method|latency_type)="([^"]*)"', labels))
+        tags = dict(re.findall(r'(?:\{|,)(request_method|latency_type|tunnel_service_status)="([^"]*)"', labels))
         method, phase = tags.get("request_method"), tags.get("latency_type")
         if method not in METHODS or phase not in PHASES:
             continue
+        status = tags.get("tunnel_service_status", "")
+        if not re.fullmatch("[1-5][0-9]{2}", status):
+            status = "unknown"
         field = labels.split("{", 1)[0][len(PREFIX):]
         value = float(value)
         if not math.isfinite(value) or value < 0 or (field == "count" and not value.is_integer()):
             raise ValueError("Invalid timing counter")
-        key = method, phase, field
+        key = (method, status), phase, field
         counters[key] = counters.get(key, 0) + value
     if not start or not math.isfinite(start) or start < 0:
         raise ValueError("Missing process start time")
-    for method, _, _ in counters:
-        if any((method, phase, field) not in counters for phase in PHASES for field in ("count", "sum")):
+    for series in {k[0] for k in counters}:
+        if any((series, phase, field) not in counters for phase in PHASES for field in ("count", "sum")):
             raise ValueError("Incomplete timing snapshot")
     return start, counters
 
@@ -46,16 +49,16 @@ def compare(before, after):
     if any(v < 0 for v in delta.values()):
         raise ValueError("Timing counter reset")
     rows = []
-    for method in METHODS:
+    for series in sorted({k[0] for k in delta}, key=lambda s: (METHODS.index(s[0]), s[1])):
         totals, processing = PHASES
-        n = delta.get((method, totals, "count"), 0)
-        done = delta.get((method, processing, "count"), 0)
-        total = delta.get((method, totals, "sum"), 0)
-        elapsed = delta.get((method, processing, "sum"), 0)
+        n = delta[series, totals, "count"]
+        done = delta[series, processing, "count"]
+        total = delta[series, totals, "sum"]
+        elapsed = delta[series, processing, "sum"]
         if n != done or elapsed > total or (not n and total):
             raise ValueError("Mismatched phase measurements, retry in a quiet window")
         if n:
-            rows.append((method, int(n), (total - elapsed) / n, elapsed / n, total / n))
+            rows.append((*series, int(n), (total - elapsed) / n, elapsed / n, total / n))
     return rows
 
 
@@ -87,9 +90,9 @@ def main():
         raise SystemExit("Invalid or interrupted tunnel measurement. Check the local listener and retry.") from None
     if not rows:
         raise SystemExit("No completed MCP calls in this window.")
-    print("method calls mean_wait_ms mean_processing_and_delivery_ms mean_total_ms")
-    for method, count, wait, processing, total in rows:
-        print(f"{method} {count} {wait:.1f} {processing:.1f} {total:.1f}")
+    print("method tunnel_status calls mean_wait_ms mean_processing_and_delivery_ms mean_total_ms")
+    for method, status, count, wait, processing, total in rows:
+        print(f"{method} {status} {count} {wait:.1f} {processing:.1f} {total:.1f}")
 
 
 if __name__ == "__main__":
