@@ -230,6 +230,13 @@ ChatGPT / Dot  ──▶  OpenAI Secure MCP Tunnel  ──▶  自托管主机�
 1. 前往 [OpenAI Platform Tunnels 设置](https://platform.openai.com/settings/organization/tunnels) 创建一条 Tunnel，并准备仅具备 Tunnels 使用权限的运行密钥。
 2. 在已完成本项目部署与 UIS 登录的主机上，参考官方 [Secure MCP Tunnel 文档](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) 启动 `tunnel-client`，将其对接至本项目的 `./deploy/stdio`（按需追加 `--module` 参数，或直接使用读写模式 `serve`）。
 
+**后续发布**。只改 Python 实现时，已连接的工具会使用重新加载后的实现。工具增删、参数、说明或返回结构变化时，还要在 ChatGPT 网页版进入该插件的 Settings → Refresh tools，核对工具列表。旧对话可能仍引用先前的定义，建议在新对话验证。插件版本号和 Python 包版本独立。
+
+对于由 systemd 托管、独占本机 8080 监控端口的单通道 Linux 部署，可在维护窗口执行 `python3 -I deploy/wait-tunnel-ready.py --reload-idle-stdio`，保留隧道，只替换空闲的 Python 子进程。适用于 `fudan-mcp-tunnel.service` 直接托管项目根目录下的 `.venv/bin/python -m fdu_mcp serve`，并且已在隔离环境确认客户端采用 `--mcp.stdio-failure-policy=restart`。默认不带参数只检查就绪状态。
+
+- 先备份并验证待发布版本。避开预约窗口，在无新请求进入时操作。脚本检查队列、工作线程、命令计数、子进程和预约服务；检查与发送信号之间仍有极短的竞态。没有独占维护窗口时不要执行。
+- 新子进程存活只说明进程已更换。通过连接器完成一次只读调用后再验收。失败时检查日志，必要时恢复备份、完整重启服务再运行默认检查。不要自动重放写入。调整隧道配置、环境变量或启动参数时仍需完整重启。
+
 #### 第 2 步：在 ChatGPT 网页版添加为自定义插件
 
 1. 使用浏览器打开 [ChatGPT Plugins 入口](https://chatgpt.com/plugins)（官方添加入口目前仅在网页版提供；如果在手机 App 中找不到入口，可用 Safari 或手机浏览器打开网页版操作）。
