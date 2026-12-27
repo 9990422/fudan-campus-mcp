@@ -27,8 +27,8 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         request.storage_state.return_value = {"cookies": cookies}
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            forum_vpn.save_private_json(forum_vpn.token_file(root).with_name("gateway-session.json"), cookies)
             with patch.object(forum_vpn.browser, "state_dir", return_value=root), \
-                    patch.object(forum_vpn, "saved_vpn_cookies", return_value=cookies), \
                     patch.object(forum_vpn.http_session, "new_context", AsyncMock(return_value=request)), \
                     patch.object(forum_vpn.browser, "browser") as chromium:
                 async def read(context, loaded_root):
@@ -260,11 +260,12 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         fresh = {"name": "route", "value": "healthy-node", "domain": "webvpn.fudan.edu.cn", "path": "/", "expires": -1}
         seen_routes = []
 
-        async def fake_gateway(cookies, load, root):
+        async def fake_gateway(cookies, load, root, *, pooled=True):
             route = next((c["value"] for c in cookies if c["name"] == "route"), None)
             seen_routes.append(route)
             if len(seen_routes) == 1:
                 raise TimeoutError("dead node")
+            self.assertFalse(pooled)
             return "ok"
 
         with TemporaryDirectory() as directory, \

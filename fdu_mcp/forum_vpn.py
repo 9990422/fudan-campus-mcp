@@ -8,9 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode, urljoin
 
-from playwright.async_api import APIRequestContext
-
-from . import browser, campus_gateway, credentials, http_session, webvpn_cas
+from . import browser, campus_gateway, credentials, http_session, performance, runtime, webvpn_cas
 from .parsers import SourceError, TZ
 
 # Fixed service paths used by DanXi's WebVPN transport. The VPN session
@@ -28,11 +26,23 @@ class BrowserRequired(Exception):
 
 
 class GatewayRequest:
-    def __init__(self, request: APIRequestContext):
+    def __init__(self, request: http_session.Client, *, renewable=False):
         self.request = request
+        self.renewable = renewable
 
     async def cookies(self, _url):
         return (await self.request.storage_state())["cookies"]
+
+    async def add_cookies(self, cookies):
+        # The CAS client already verified this new session. Never merge stale
+        # routing cookies or credentials from any other campus application.
+        if not cookies or any(not isinstance(c, dict) or c.get("domain") not in (
+                campus_gateway.VPN_HOST, "." + campus_gateway.VPN_HOST) for c in cookies):
+            raise SourceError("request_failed", "WebVPN 未返回有效的网关会话。")
+        try:
+            self.request.replace_cookies(cookies)
+        except browser.BrowserError:
+            raise SourceError("request_failed", "WebVPN 会话格式异常。") from None
 
 
 async def request_json(context, url, *, token=None, data=None, post=False):
@@ -123,7 +133,8 @@ async def remember_vpn(context, root):
                if cookie["domain"].lstrip(".") == campus_gateway.VPN_HOST]
     if cookies:
         token_path = token_file(root)
-        save_private_json(token_path.with_name("gateway-session.json"), cookies)
+        if not isinstance(context, GatewayRequest) or cookies != saved_vpn_cookies(root):
+            save_private_json(token_path.with_name("gateway-session.json"), cookies)
         save_private_json(token_path.with_name("gateway-last-success.json"),
                           {"confirmed_at": datetime.now(TZ).isoformat(timespec="seconds")})
 
@@ -175,13 +186,16 @@ async def sign_in_vpn(context, root):
         raise SourceError("login_required", MISSING_VPN)
     raw = await asyncio.to_thread(credentials.read_credential, root)
     if raw is None:
+        if isinstance(context, GatewayRequest):
+            raise BrowserRequired
         raise SourceError("login_required", MISSING_VPN)
     try:
         credential = credentials.Credential(**json.loads(raw))
     except (TypeError, ValueError):
         raise SourceError("login_required", MISSING_VPN) from None
     try:
-        cookies = await webvpn_cas.establish(credential)
+        with performance.measure(login=True):
+            cookies = await webvpn_cas.establish(credential)
     except SourceError as error:
         if error.status == "login_required":
             guard.touch(mode=0o600)
@@ -191,17 +205,20 @@ async def sign_in_vpn(context, root):
 
 
 async def with_vpn(context, root, url, **kwargs):
-    return await using_vpn(context, root, lambda: request_json(context, url, **kwargs))
+    return await using_vpn(context, root, lambda: request_json(context, url, **kwargs),
+                           allow_direct=not kwargs.get("post"))
 
 
-async def using_vpn(context, root, load):
+async def using_vpn(context, root, load, *, allow_direct=False):
     try:
         response = await load()
     except SourceError as error:
         if error.status != "login_required" or str(error) != MISSING_VPN:
             raise
         if isinstance(context, GatewayRequest):
-            raise BrowserRequired from None
+            if not allow_direct or not context.renewable:
+                raise BrowserRequired from None
+            context.renewable = False
         async with VPN_AUTO_LOCK:
             await sign_in_vpn(context, root)
             response = await load()
@@ -273,15 +290,19 @@ class MalformedCookies(BrowserRequired):
     """Cached gateway cookies could not be loaded cleanly."""
 
 
-async def _gateway_request(cookies, load, root):
+async def _gateway_request(cookies, load, root, *, pooled=True):
     try:
-        request = await http_session.new_context(storage_state={"cookies": cookies, "origins": []})
+        request = await http_session.new_context(storage_state={"cookies": cookies, "origins": []},
+                                                 scope=("webvpn", root) if pooled else None)
     except browser.BrowserError as error:
         # The browser profile can still contain a usable session
         # if a previously persisted snapshot is malformed.
         raise MalformedCookies from error
     try:
-        return await load(GatewayRequest(request), root)
+        pool = browser._idle_pool
+        renewable = (pooled and runtime.managed.get() and pool is not None and pool.context is None
+                     and not token_file(root).with_name("uis-manual-login-required").exists())
+        return await load(GatewayRequest(request, renewable=renewable), root)
     finally:
         await request.dispose()
 
@@ -292,6 +313,8 @@ async def read_with_session(load, *, retry_on_timeout: bool = True):
         if cookies:
             try:
                 try:
+                    if not retry_on_timeout:
+                        return await _gateway_request(cookies, load, root, pooled=False)
                     return await _gateway_request(cookies, load, root)
                 except MalformedCookies:
                     cookies = []
@@ -301,9 +324,16 @@ async def read_with_session(load, *, retry_on_timeout: bool = True):
                     route_cookie = await webvpn_cas.probe_healthy_route()
                     if route_cookie is None:
                         raise
-                    cookies = _replace_route_cookie(cookies, route_cookie)
-                    save_private_json(token_file(root).with_name("gateway-session.json"), cookies)
-                    return await _gateway_request(cookies, load, root)
+                    # A renewal may have rotated the session before the timeout.
+                    # Keep the known snapshot until a fresh connection succeeds.
+                    previous = saved_vpn_cookies(root)
+                    if not previous:
+                        raise
+                    cookies = _replace_route_cookie(previous, route_cookie)
+                    result = await _gateway_request(cookies, load, root, pooled=False)
+                    if saved_vpn_cookies(root) == previous:
+                        save_private_json(token_file(root).with_name("gateway-session.json"), cookies)
+                    return result
             except BrowserRequired:
                 pass
         async with browser.browser(root) as context:

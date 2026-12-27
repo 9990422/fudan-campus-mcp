@@ -13,6 +13,15 @@ TABLE = {"activities": [{"lessonCode": "MATH101.01", "courseName": "虚构数学
 
 
 class PublishedExamsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_table_avoids_download_and_parse(self):
+        with TemporaryDirectory() as directory, patch.object(published_exams, "download_text") as download, \
+                patch.object(published_exams, "parse") as parse:
+            items, report = await published_exams.supplement(
+                {"activities": []}, date(2026, 9, 7), [], True, root=Path(directory))
+            self.assertEqual((items, report.status, report.cached), ([], "empty", False))
+            download.assert_not_called()
+            parse.assert_not_called()
+
     async def test_document_cache_reuses_fetch_time_and_applies_current_personal_exclusions(self):
         with TemporaryDirectory() as directory, patch.object(
             published_exams, "download_text", return_value=DOCUMENT,

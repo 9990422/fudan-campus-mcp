@@ -8,7 +8,7 @@ from contextlib import suppress
 from datetime import date, datetime, timedelta
 from urllib.request import HTTPRedirectHandler, build_opener
 
-from . import parsers as p
+from . import parsers as p, performance
 from .forum_vpn import save_private_json
 
 SOURCE = "复旦大学 · 本科生课程表（公开排考）"
@@ -31,7 +31,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 def download_text(command: str) -> str:
     try:
-        with build_opener(NoRedirect()).open(AUTUMN_2026_PDF, timeout=8) as response:
+        with performance.measure(), build_opener(NoRedirect()).open(AUTUMN_2026_PDF, timeout=8) as response:
             pdf = response.read(MAX_DOCUMENT_BYTES + 1)
     except (OSError, ValueError):
         raise p.SourceError("request_failed", "公开课表 PDF 暂时无法下载。") from None
@@ -123,6 +123,10 @@ async def supplement(table, monday, personal, include_finished, *, root=None) ->
         now = datetime.now(p.TZ)
         path = root / CACHE_NAME if root is not None else None
         cached = cached_document(path, now)
+        if not lessons:
+            return [], p.SourceReport(
+                source=SOURCE, status="empty", fetched_at=cached[1] if cached else None,
+                cached=cached is not None, message="没有需要补查公开排考的教学班。")
         if cached:
             document, fetched_at = cached
         else:
@@ -131,8 +135,9 @@ async def supplement(table, monday, personal, include_finished, *, root=None) ->
                 raise p.SourceError("unsupported", "本机缺少公开排考所用的 pdftotext。")
             document = await asyncio.wait_for(asyncio.to_thread(download_text, command), timeout=19)
             fetched_at = datetime.now(p.TZ)
+        parsed = await asyncio.to_thread(parse, document, lessons)
         items = [
-            item for item in parse(document, lessons)
+            item for item in parsed
             if monday <= item.date < monday + timedelta(weeks=26)
             and (include_finished or (item.ends_at >= now if item.ends_at else item.date >= now.date()))
         ]
