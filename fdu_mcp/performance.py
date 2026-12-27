@@ -25,6 +25,13 @@ class Activity:
     network_ms: int = 0
     login_ms: int = 0
     page_cache_hits: int = 0
+    in_flight: int = 0
+    network_start: float = 0
+    network_seconds: float = 0
+
+    @property
+    def network_wall_ms(self):
+        return round(self.network_seconds * 1000)
 
 
 activity = ContextVar("mcp_activity", default=None)
@@ -34,19 +41,27 @@ activity = ContextVar("mcp_activity", default=None)
 def measure(login=False):
     stats = activity.get()
     start = monotonic()
+    if stats is not None and not login:
+        if stats.in_flight == 0:
+            stats.network_start = start
+        stats.in_flight += 1
     try:
         yield
     finally:
         if stats is not None:
-            elapsed = round((monotonic() - start) * 1000)
+            end = monotonic()
+            elapsed = round((end - start) * 1000)
             if login:
                 stats.login_ms += elapsed
             else:
+                stats.in_flight -= 1
+                if stats.in_flight == 0:
+                    stats.network_seconds += end - stats.network_start
                 stats.requests += 1
                 stats.network_ms += elapsed
 
 
-def record(root, event):
+def record(root, event, *, network_wall_ms=None):
     if not root.is_dir():
         return
     with closing(sqlite3.connect(root / JOURNAL, timeout=.1)) as db, db:
@@ -58,6 +73,12 @@ def record(root, event):
             requests INTEGER, network INTEGER, login INTEGER)""")
         db.execute("DELETE FROM calls WHERE id <= (SELECT max(id) FROM calls) - ? + 1", (MAX_EVENTS,))
         row_id = db.execute("INSERT INTO calls VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?)", event).lastrowid
+        if network_wall_ms is not None and event[8] > 1:
+            # Old releases use positional INSERTs. Preserve the calls table verbatim.
+            db.execute("CREATE TABLE IF NOT EXISTS network_wall(id INTEGER PRIMARY KEY, ms INTEGER)")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS expire_network_wall AFTER DELETE ON calls
+                        BEGIN DELETE FROM network_wall WHERE id=OLD.id; END""")
+            db.execute("INSERT INTO network_wall VALUES(?,?)", (row_id,network_wall_ms))
         if row_id % 64 == 1:
             db.execute("DELETE FROM calls WHERE at < ?", (cutoff(30),))
 
@@ -116,7 +137,10 @@ def history(root, days=None):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
         if days is None:
             return _summary(db, cutoff(30))
-        for row in db.execute("""SELECT tool,at,status,ms,queue,bytes,mode,launches,requests,network,login
+        has_wall = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='network_wall'").fetchone()
+        elapsed = "(SELECT ms FROM network_wall WHERE id=calls.id)" if has_wall else "NULL"
+        for row in db.execute(f"""SELECT tool,at,status,ms,queue,bytes,mode,launches,requests,network,login,
+                                CASE WHEN requests<=1 THEN network ELSE {elapsed} END
                                 FROM calls WHERE at>=? ORDER BY id DESC""", (cutoff(days or 30),)):
             rows[row[0]].append(row)
     result = {}
@@ -136,6 +160,8 @@ def history(root, days=None):
                 info["last_live"] = dict(at=event[1], total_ms=event[3], queue_ms=event[4],
                                          browser_launches=event[7], requests=event[8],
                                          network_ms=event[9], login_ms=event[10])
+                if event[11] is not None:
+                    info["last_live"]["network_wall_ms"] = event[11]
                 info["login_calls"] = sum(r[10] > 0 for r in live)
             info.update(_timing_groups(live))
             hits = sum(r[6] in ("cache","shared_cache") for r in events)

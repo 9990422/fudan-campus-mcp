@@ -198,7 +198,8 @@ class CampusMCP(FastMCP):
                  round((monotonic()-start)*1000), round((acquired-start)*1000), size, mode,
                  stats.launches, stats.requests, stats.network_ms, stats.login_ms)
         with suppress(sqlite3.Error, OSError):
-            await asyncio.to_thread(performance.record, browser.state_dir(), event)
+            await asyncio.to_thread(performance.record, browser.state_dir(), event,
+                                    network_wall_ms=stats.network_wall_ms)
 
     async def health(self, probe, days=None):
         from . import grab
@@ -242,13 +243,14 @@ class CampusMCP(FastMCP):
                       "shared_entries": cached, "days": days, "max_events": performance.MAX_EVENTS,
                       **performance.service_memory(),
                       "live_ms": "服务端分位数扣除排队，排除缓存及合并。after_idle 为同工具间隔至少 60 秒，"
-                                 "repeat 为连续查询，仅分组成功实查。网络和认证统计可能重叠。"}
+                                 "repeat 为连续查询，仅分组成功实查。network_ms 累加各次请求，"
+                                 "network_wall_ms 合并重叠请求，两者均可能与认证重叠。"}
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
         if health_status == "partial":
             detail = {**(detail or {}), "task_counts": "任务库暂时无法读取，任务数量未知。"}
-        return Health(status=health_status, version="0.2.31", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status=health_status, version="0.2.32", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)

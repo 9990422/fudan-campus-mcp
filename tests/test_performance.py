@@ -273,6 +273,55 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(performance._timing_groups([event]))
         self.assertFalse(performance._timing_groups([event, (None, "bad", "ok"), event]))
 
+    def test_parallel_timing_unions_windows_even_on_failure(self):
+        stats = performance.Activity()
+        self.addCleanup(performance.activity.reset,performance.activity.set(stats))
+        with patch.object(performance,"monotonic",side_effect=[0,.1,.2,.3,.45,.5,.7,.8]):
+            with performance.measure(login=True):
+                with performance.measure():
+                    with performance.measure():
+                        pass
+                with self.assertRaises(TimeoutError):
+                    with performance.measure():
+                        raise TimeoutError
+        self.assertEqual((stats.requests,stats.in_flight,stats.login_ms),(3,0,800))
+        self.assertEqual((stats.network_ms,stats.network_wall_ms),(650,550))
+
+    async def test_interleaved_timing_ends_in_start_order(self):
+        stats = performance.Activity()
+        self.addCleanup(performance.activity.reset,performance.activity.set(stats))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        async def second():
+            with performance.measure():
+                entered.set()
+                await release.wait()
+        with patch.object(performance,"monotonic",side_effect=[0,.1,.2,.3]):
+            with performance.measure():
+                task = asyncio.create_task(second())
+                await entered.wait()
+            release.set()
+            await task
+        self.assertEqual((stats.network_ms,stats.network_wall_ms),(400,300))
+
+    def test_optional_wall_history_is_bounded_and_rollback_compatible(self):
+        import sqlite3
+        from contextlib import closing
+        event = ("sample",datetime.now(parsers.TZ).isoformat(),"ok",200,1,32,"http",0,2,301,0)
+        performance.record(self.root,event)
+        self.assertNotIn("network_wall_ms",performance.history(self.root,1)["sample"]["last_live"])
+        with patch.object(performance,"MAX_EVENTS",3):
+            for _ in range(6):
+                performance.record(self.root,event,network_wall_ms=175)
+            self.assertEqual(performance.history(self.root,1)["sample"]["last_live"]["network_wall_ms"],175)
+            self.assertNotIn("last_live",performance.history(self.root)["sample"])
+            with closing(sqlite3.connect(self.root/performance.JOURNAL)) as db,db:
+                self.assertEqual(db.execute("SELECT count(*) FROM network_wall").fetchone()[0],3)
+                db.execute("INSERT INTO calls VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?)",event)
+                db.execute("DELETE FROM calls WHERE id=(SELECT min(id) FROM calls)")
+                self.assertEqual(db.execute("SELECT count(*) FROM network_wall").fetchone()[0],2)
+            self.assertNotIn("network_wall_ms",performance.history(self.root,1)["sample"]["last_live"])
+
     def test_service_memory_components_do_not_double_count_subfields(self):
         with patch.object(Path, "read_text", side_effect=[
                 "0::/system.slice/test.service", "16384", "anon 10240\nfile 4096\nshmem 512\nkernel 2048\n"]):
