@@ -168,6 +168,8 @@ async def fudan_academic_overview(
         for row in result.items:
             kind = (row.submission_status or "unknown") if row.category == "作业截止" else row.category
             result.counts[kind] = result.counts.get(kind, 0) + 1
+        if not result.message:
+            result.message = overview.deadline_summary(result, datetime.now(p.TZ))
     return result
 
 

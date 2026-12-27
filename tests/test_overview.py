@@ -93,7 +93,7 @@ class DeadlineTest(unittest.IsolatedAsyncioTestCase):
             url=None, submission_status="submitted",
         )])
         context = SimpleNamespace(request=object())
-        for calendar_result, expected in (({"2"}, ["2"]), (p.changed("Unexpected calendar"), ["1", "2", "3"])):
+        for calendar_result, expected in (({"2": {}}, ["2"]), (p.changed("Unexpected calendar"), ["1", "2", "3"])):
             calendar = (AsyncMock(side_effect=calendar_result) if isinstance(calendar_result, Exception)
                         else AsyncMock(return_value=calendar_result))
             with (TemporaryDirectory() as directory,

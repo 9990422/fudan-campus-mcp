@@ -32,7 +32,7 @@ def scope_for(root, name):
     return academic_scope(root) if name in ACADEMIC else "public"
 
 
-def exchange(root, key, text=None, ttl=0, *, invalidate=False, scope=None):
+def exchange(root, key, text=None, ttl=0, *, invalidate=False, scope=None, seed=False):
     name, args = key
     if name not in TTL or not root.is_dir():
         return
@@ -42,6 +42,8 @@ def exchange(root, key, text=None, ttl=0, *, invalidate=False, scope=None):
     path = root / DATABASE
     digest = current + ":" + hashlib.sha256((name + args).encode()).hexdigest()
     now = time()
+    if seed and (text is None or len(text.encode()) > MAX_BYTES):
+        return
     if invalidate or (text is not None and len(text.encode()) > MAX_BYTES):
         if path.is_file():
             with closing(sqlite3.connect(path, timeout=.05)) as db, db:
@@ -57,10 +59,17 @@ def exchange(root, key, text=None, ttl=0, *, invalidate=False, scope=None):
                     if isinstance(data, dict) and data.get("status")=="ok" and data.get("fetched_at"):
                         return row[0], data
         return
-    with closing(sqlite3.connect(path, timeout=.05)) as db, db:
+    with closing(sqlite3.connect(path, timeout=0 if seed else .05)) as db, db:
         page_size = db.execute("PRAGMA page_size").fetchone()[0]
         db.execute(f"PRAGMA max_page_count={MAX_DATABASE_BYTES // page_size}")
         db.execute("CREATE TABLE IF NOT EXISTS cache(digest TEXT PRIMARY KEY, expires REAL, body TEXT)")
+        if seed:
+            # Never replace a live entry, slide its expiry or evict another key.
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM cache WHERE digest=? AND expires>?", (digest, now)).fetchone():
+                return
+            if db.execute("SELECT count(*) FROM cache WHERE expires>?", (now,)).fetchone()[0] >= MAX_KEYS:
+                return
         db.execute("DELETE FROM cache WHERE expires<=? OR digest=?", (now, digest))
         db.execute("DELETE FROM cache WHERE rowid IN (SELECT rowid FROM cache ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
                    (MAX_KEYS - 1,))

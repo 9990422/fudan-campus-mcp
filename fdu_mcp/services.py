@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import sys
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from . import browser as b
-from . import http_session, jwgl_cas, live
+from . import http_session, jwgl_cas, live, public_cache, runtime
 from . import parsers as p
 from . import published_exams
 
@@ -229,10 +230,32 @@ async def timetable_page(context, page, base: str, *, root=None):
     return html
 
 
-async def timetable_data(context, page, base: str, wanted: str | None = None, *, root=None):
+def _seed_terms(root, scope, terms, now):
+    from . import academic
+    for name, build in (
+        ("fudan_jw_semesters", lambda: academic.semester_result(*terms, now)),
+        ("fudan_jw_teaching_week", lambda: academic.week_from_terms(*terms, now.date(), None)),
+    ):
+        with suppress(sqlite3.Error, OSError, p.SourceError, ValueError, TypeError, AttributeError):
+            result = build()
+            if result.status == "ok" and result.fetched_at:
+                public_cache.exchange(root, (name, "{}"), result.model_dump_json(exclude_none=True),
+                                      public_cache.TTL[name], scope=scope, seed=True)
+
+
+async def timetable_terms(context, page, base, *, root=None):
+    scope = public_cache.academic_scope(root) if root and runtime.managed.get() else None
     html = await timetable_page(context, page, base, root=root)
+    terms = p.semester_entries(html)
+    if scope:
+        await asyncio.to_thread(_seed_terms, root, scope, terms, datetime.now(p.TZ))
+    return terms
+
+
+async def timetable_data(context, page, base: str, wanted: str | None = None, *, root=None):
+    terms = await timetable_terms(context, page, base, root=root)
     url = base + b.TIMETABLE_PATH
-    semester_id, monday = p.semester(html, wanted)
+    semester_id, monday = p.resolve_semester(*terms, wanted)
     body = await b.get_body(context, f"{url}/semester/{semester_id}/print-data", url)
     return p.student_table(body), semester_id, monday
 
@@ -262,14 +285,14 @@ async def read_from_browser(context, root, request: live.Query, *, api_only=Fals
         if source == p.COURSES:
             week = request.week
             if week is None:
-                from .academic import teaching_week
-                html = await timetable_page(context, page, base, root=root)
-                current = teaching_week(html, datetime.now(p.TZ).date(), request.wanted)
+                from .academic import week_from_terms
+                terms = await timetable_terms(context, page, base, root=root)
+                current = week_from_terms(*terms, datetime.now(p.TZ).date(), request.wanted)
                 if current.week is None or current.week > 53:
                     return p.Result(status="empty", source=source, items=[], semester_id=current.semester_id,
                                     message="今天不在可查询的教学周范围内。", fetched_at=datetime.now(p.TZ))
                 week = current.week
-                semester_id, monday = p.semester(html, current.semester_id)
+                semester_id, monday = p.resolve_semester(*terms, current.semester_id)
                 url = base + b.TIMETABLE_PATH
                 table = p.student_table(await b.get_body(context, f"{url}/semester/{semester_id}/print-data", url))
             else:

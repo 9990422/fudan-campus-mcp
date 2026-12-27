@@ -80,7 +80,7 @@ class GatewaySpeedTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_academic_pools_keep_two_idle_sockets_longer(self):
         with patch.object(httpx, "AsyncHTTPTransport", wraps=httpx.AsyncHTTPTransport) as create:
-            for system, expiry in (("jwgl", 65), ("elearning", 65), ("campus", 20), ("webvpn", 20)):
+            for system, expiry in (("jwgl", 65), ("elearning", 165), ("campus", 20), ("webvpn", 20)):
                 async with http_session.direct_client(scope=(system, self.root)):
                     limits = create.call_args.kwargs["limits"]
                     self.assertEqual((limits.keepalive_expiry, limits.max_keepalive_connections), (expiry, 2))

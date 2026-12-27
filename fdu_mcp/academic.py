@@ -105,8 +105,27 @@ def semester_boundary(entry):
     return None
 
 
+def semester_result(default, entries, now):
+    current, start = parsers.resolve_semester(default, entries, today=now.date())
+    semesters = []
+    for ident, entry in entries.items():
+        monday = None
+        with suppress(ValueError):
+            monday = parsers.teaching_monday(entry.get("startDate"))
+        semesters.append(Semester(id=ident, name=plain(entry.get("name")), teaching_start=monday,
+                                  current=ident == current, end_date=semester_boundary(entry)))
+    semesters.sort(key=lambda item: item.teaching_start or date.min, reverse=True)
+    week = week_result(now.date(), current, start, semester_boundary(entries[current]))
+    return Result(status="ok", message="已读取学期列表。" + week.message, semesters=semesters,
+                  semester_id=current, fetched_at=now, day=week.day, week=week.week,
+                  week_start=week.week_start, week_end=week.week_end)
+
+
 def teaching_week(html, day, wanted):
-    default, entries = parsers.semester_entries(html)
+    return week_from_terms(*parsers.semester_entries(html), day, wanted)
+
+
+def week_from_terms(default, entries, day, wanted):
     if wanted is None:
         eligible = []
         for sid, entry in entries.items():
@@ -299,21 +318,7 @@ async def read(context, root, request, *, api_only=False):
             return teaching_week(html, date.fromisoformat(request.day) if request.day else datetime.now(parsers.TZ).date(),
                                  request.semester_id)
         if request.operation == "semesters":
-            now = datetime.now(parsers.TZ)
-            default, entries = parsers.semester_entries(html)
-            current, start = parsers.resolve_semester(default, entries, today=now.date())
-            semesters = []
-            for ident, entry in entries.items():
-                monday = None
-                with suppress(ValueError):
-                    monday = parsers.teaching_monday(entry.get("startDate"))
-                semesters.append(Semester(id=ident, name=plain(entry.get("name")), teaching_start=monday,
-                                          current=ident == current, end_date=semester_boundary(entry)))
-            semesters.sort(key=lambda item: item.teaching_start or date.min, reverse=True)
-            week = week_result(now.date(), current, start, semester_boundary(entries[current]))
-            return Result(status="ok", message="已读取学期列表。" + week.message, semesters=semesters,
-                          semester_id=current, fetched_at=now, day=week.day, week=week.week,
-                          week_start=week.week_start, week_end=week.week_end)
+            return semester_result(*parsers.semester_entries(html), datetime.now(parsers.TZ))
         if request.operation == "lessons":
             default, entries = parsers.semester_entries(html)
             current, _ = parsers.resolve_semester(default, entries)

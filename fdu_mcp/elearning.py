@@ -132,6 +132,8 @@ async def fetch_json(request, url):
                 if _is_permission_denied_401(data):
                     raise SourceError("unsupported", "该课程未向当前账号开放此内容。")
             raise login_required()
+        if status in {400, 422} and "assignment_ids%5B%5D=" in url:
+            raise SourceError("unsupported", "该课程不支持按作业编号筛选。")
         if status in {403, 404}:
             raise SourceError("unsupported", "该课程或接口对当前账号不可用。")
         if status != 200:
@@ -166,8 +168,8 @@ async def rows(request, path, params):
 
 
 async def calendar_assignment_courses(request, course_ids, start, end):
-    """Use the current user's calendar to find courses with dated assignments."""
-    found = set()
+    """Index assignment IDs and due times by course, without trusting calendar submissions."""
+    found = {}
     # Canvas accepts at most ten contexts. Pad date-only filters for the
     # site's calendar timezone and apply the Beijing date filter locally.
     for offset in range(0, len(course_ids), 10):
@@ -192,8 +194,31 @@ async def calendar_assignment_courses(request, course_ids, start, end):
             if due is None or displayed is None or due != displayed:
                 raise changed("eLearning 日历与作业的截止时间不一致。")
             if start <= due.date() <= end:
-                found.add(course)
+                ident = str(assignment["id"])
+                times = found.setdefault(course, {})
+                if times.setdefault(ident, due) != due:
+                    raise changed("同一份作业在日历中出现了不同的截止时间。")
     return found
+
+
+async def deadline_items(request, operation, expected):
+    """Filter a small calendar match on Canvas; verify against the live assignment API."""
+    course = operation.course_id
+    if expected and len(expected) <= 20:
+        params = [("include[]", "submission"), *(("assignment_ids[]", ident) for ident in sorted(expected))]
+        try:
+            data = await rows(request, f"/api/v1/courses/{course}/assignments", params)
+            if all(row.get("course_id") is None or str(row["course_id"]) == course for row in data):
+                items = [parse_item(row, "assignments", course) for row in data]
+                actual = {item.id: item.due_at for item in items}
+                # Older installations can ignore the filter and return a full page.
+                if len(actual) == len(items) and all(actual.get(k) == v for k, v in expected.items()):
+                    return items
+        except SourceError as error:
+            if error.status not in {"unsupported", "structure_changed"}:
+                raise
+    result = await read(request, operation)
+    return result.items or []
 
 
 def timestamp(value):

@@ -154,6 +154,7 @@ async def deadlines(context, root, start, end, *, saved_session=False, keyword=N
 
     selected = [course for course in courses.items or []
                 if not keyword or matches_course(keyword, course.title, course.course_code)]
+    candidates = {}
     if saved_session and len(selected) >= 3:
         try:
             async with asyncio.timeout_at(min(deadline, loop.time() + CALENDAR_BUDGET)):
@@ -172,13 +173,14 @@ async def deadlines(context, root, start, end, *, saved_session=False, keyword=N
             try:
                 operation = live.ElearningQuery(source="elearning", operation="assignments", course_id=course.course_id)
                 async with asyncio.timeout(8):
-                    result = await elearning.read(context.request, operation)
+                    assignments = await elearning.deadline_items(
+                        context.request, operation, candidates.get(course.course_id))
                 return [Entry(category="作业截止", title=item.title, source=ASSIGNMENTS,
                               course=course.title, course_code=course.course_code, date=item.due_at.date(),
                               due_at=item.due_at, source_url=item.url,
                               course_id=course.course_id, assignment_id=getattr(item, "id", None),
                               submission_status=item.submission_status)
-                        for item in result.items or [] if item.due_at and start <= item.due_at.date() <= end], None
+                        for item in assignments if item.due_at and start <= item.due_at.date() <= end], None
             except FAILURES as error:
                 return [], report(f"{ASSIGNMENTS} · {course.title}", error=error)
 
@@ -254,6 +256,37 @@ def filter_course(result, keyword):
         keyword, item.course or (item.title if item.category != "作业截止" else ""), item.course_code)]
     return result.model_copy(update={"items": items, "course_keyword": keyword.strip(),
                                      "status": "empty" if result.status == "ok" and not items else result.status})
+
+
+def deadline_summary(result, now):
+    """Summarize only the filtered entries returned to the caller."""
+    upcoming = []
+    overdue = unknown = 0
+    for item in result.items:
+        if item.category != "作业截止":
+            continue
+        if item.submission_status in (None, "unknown"):
+            unknown += 1
+        elif item.submission_status == "pending" and item.due_at:
+            if item.due_at < now:
+                overdue += 1
+            else:
+                upcoming.append(item.due_at)
+    parts = []
+    if overdue:
+        parts.append(f"已过截止且未交 {overdue} 项")
+    if upcoming:
+        soon = sum(due <= now + timedelta(hours=24) for due in upcoming)
+        if soon:
+            parts.append(f"24 小时内截止且未交 {soon} 项")
+        nearest = min(upcoming).astimezone(p.TZ)
+        parts.append(f"下一项未交作业 {nearest:%m-%d %H:%M} 截止")
+    if unknown:
+        parts.append(f"{unknown} 项提交状态待核对")
+    if not parts:
+        return None
+    prefix = "仅按已读到的结果，" if result.status == "partial" else "本次范围内，"
+    return prefix + "，".join(parts) + "。"
 
 
 async def assignment_source(context, root, start, end, *, saved_session=False, keyword=None):

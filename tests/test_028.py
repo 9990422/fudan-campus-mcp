@@ -1,0 +1,135 @@
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+from fdu_mcp import __main__ as app, academic, browser, elearning, live, overview, parsers, public_cache
+from fdu_mcp import runtime, services
+
+
+class DeadlineTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.when = datetime(2030, 5, 1, 23, tzinfo=parsers.TZ)
+        self.row = dict(id=10, course_id=3, name="fixture", due_at=self.when.isoformat(),
+                        submission_types=["online_upload"], submission={"workflow_state": "submitted"})
+        self.operation = live.ElearningQuery(source="elearning", operation="assignments", course_id="3")
+
+    async def test_calendar_and_real_submission(self):
+        day = self.when.date()
+        event = dict(assignment=dict(self.row, submission=None), context_code="course_3",
+                     start_at=self.row["due_at"])
+        with patch.object(elearning, "rows", side_effect=[[event], [self.row]]) as rows:
+            candidates = await elearning.calendar_assignment_courses(None, ["3"], day, day)
+            items = await elearning.deadline_items(None, self.operation, candidates["3"])
+            self.assertEqual(items[0].submission_status, "submitted")
+            self.assertEqual(rows.await_args.args[2], [("include[]", "submission"), ("assignment_ids[]", "10")])
+
+    async def test_disagreement_or_missing_id_uses_full_list(self):
+        for result in ([], [dict(self.row, course_id=4)], [dict(self.row, due_at=None)],
+                       [self.row, self.row], parsers.SourceError("unsupported", "no filter")):
+            with patch.object(elearning, "rows", side_effect=[result, [self.row]]) as rows:
+                items = await elearning.deadline_items(None, self.operation, {"10": self.when})
+                self.assertEqual([item.id for item in items], ["10"])
+                self.assertEqual(rows.await_args.args[2], [("include[]", "submission")])
+
+    async def test_failed_or_logged_out_is_not_replayed(self):
+        for status in ("login_required", "request_failed"):
+            with patch.object(elearning, "rows", side_effect=parsers.SourceError(status, "stop")) as rows:
+                with self.assertRaises(parsers.SourceError):
+                    await elearning.deadline_items(None, self.operation, {"10": self.when})
+                rows.assert_awaited_once()
+
+    async def test_unsupported_filter_retries_only_without_filter(self):
+        request = AsyncMock()
+        bad = AsyncMock(status=422, headers={})
+        good = AsyncMock(status=200, headers={"content-type": "application/json"})
+        good.json.return_value = [self.row]
+        request.get.side_effect = [bad, good]
+        result = await elearning.deadline_items(request, self.operation, {"10": self.when})
+        self.assertEqual(result[0].id, "10")
+        self.assertIn("assignment_ids%5B%5D=10", request.get.await_args_list[0].args[0])
+        self.assertNotIn("assignment_ids", request.get.await_args_list[1].args[0])
+
+    async def test_conflicting_calendar_dates_are_not_used(self):
+        events = []
+        for hour in (20, 21):
+            due = self.when.replace(hour=hour).isoformat()
+            events.append(dict(assignment=dict(self.row, due_at=due), context_code="course_3", start_at=due))
+        with patch.object(elearning, "rows", return_value=events):
+            with self.assertRaises(parsers.SourceError):
+                await elearning.calendar_assignment_courses(None, ["3"], self.when.date(), self.when.date())
+
+    async def test_ignored_filter_preserves_extra_assignments(self):
+        data = [self.row, dict(self.row, id=11)]
+        with patch.object(elearning, "rows", return_value=data) as rows:
+            items = await elearning.deadline_items(None, self.operation, {"10": self.when})
+            self.assertEqual([item.id for item in items], ["10", "11"])
+            rows.assert_awaited_once()
+
+    async def test_summary_uses_visible_pending_only(self):
+        now = self.when
+        items = [overview.Entry(category="作业截止", title="fixture", source=overview.ASSIGNMENTS,
+                                date=now.date(), due_at=now + timedelta(hours=h), submission_status=state)
+                 for h, state in [(-2, "submitted"), (-1, "pending"), (1, "unknown"),
+                                  (2, "pending"), (25, "pending"), (0, "not_required")]]
+        data = overview.Result(status="partial", start_date=now.date(), end_date=now.date(),
+                               items=items, sources=[])
+        with patch.object(overview, "query", return_value=data), patch.object(app, "datetime") as clock:
+            clock.now.return_value = now
+            result = await app.fudan_academic_overview(view="assignments")
+        self.assertIn("仅按已读到", result.message)
+        self.assertIn("05-02 01:00", result.message)
+        self.assertIn("已过截止且未交 1 项", result.message)
+        self.assertIn("24 小时内截止且未交 1 项", result.message)
+        self.assertIn("1 项提交状态待核对", result.message)
+        self.assertEqual(result.counts["pending"], 3)
+        self.assertEqual(sum(result.counts.values()), len(items))
+
+
+class TermCacheTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        (self.root / "chromium").mkdir()
+        browser.save_routes(self.root, {"jwgl": browser.JWGL})
+        self.enterContext(patch.object(browser, "state_dir", return_value=self.root))
+        self.now = datetime.now(parsers.TZ)
+        monday = self.now.date() - timedelta(days=self.now.weekday() + 7)
+        self.terms = ("7", {"7": dict(name="term", startDate=(monday - timedelta(days=1)).isoformat())})
+        self.scope = public_cache.academic_scope(self.root)
+
+    async def test_default_tools_reuse_metadata_only(self):
+        await app.server.prepare(serving=True)
+        self.addAsyncCleanup(app.server.prepare)
+        token = runtime.managed.set(True)
+        try:
+            with patch.object(services, "timetable_page", AsyncMock(return_value="private page")), \
+                    patch.object(parsers, "semester_entries", return_value=self.terms) as parse:
+                await services.timetable_terms(None, None, browser.JWGL, root=self.root)
+                parse.assert_called_once()
+        finally:
+            runtime.managed.reset(token)
+        with patch.object(academic, "query", side_effect=AssertionError("unexpected request")):
+            for name in ("fudan_jw_semesters", "fudan_jw_teaching_week"):
+                _, data = await app.server.call_tool(name, {})
+                self.assertEqual((data["semester_id"], data["week"]), ("7", 2))
+        self.assertNotIn(b"private page", (self.root / public_cache.DATABASE).read_bytes())
+
+    def test_seed_preserves_fresh_values_and_profile_boundary(self):
+        services._seed_terms(self.root, "changed", self.terms, self.now)
+        self.assertEqual(public_cache.count(self.root), 0)
+        services._seed_terms(self.root, self.scope, self.terms, self.now)
+        key = ("fudan_jw_semesters", "{}")
+        before = public_cache.exchange(self.root, key, ttl=21600)
+        self.assertIsNotNone(before)
+        services._seed_terms(self.root, self.scope, self.terms, self.now + timedelta(minutes=5))
+        self.assertEqual(before, public_cache.exchange(self.root, key, ttl=21600))
+
+    def test_full_cache_skips_opportunistic_writes(self):
+        with patch.object(public_cache, "MAX_KEYS", 1):
+            key = ("fudan_jw_semesters", "{}")
+            body = '{"status":"ok","fetched_at":"original"}'
+            public_cache.exchange(self.root, key, body, 21600)
+            services._seed_terms(self.root, self.scope, self.terms, self.now)
+            self.assertEqual(public_cache.count(self.root), 1)
+            self.assertEqual(public_cache.exchange(self.root, key, ttl=21600)[0], body)

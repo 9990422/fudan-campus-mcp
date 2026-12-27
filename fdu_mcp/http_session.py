@@ -45,7 +45,7 @@ def direct_client(*, scope=None, **kwargs) -> httpx.AsyncClient:
     if scope not in pools:
         # Idle expiry only. No heartbeat or connection is opened here.
         system = scope[0] if isinstance(scope, tuple) and scope else None
-        expiry = 65 if system in ("jwgl", "elearning") else 20
+        expiry = {"jwgl": 65, "elearning": 165}.get(system, 20)
         pools[scope] = httpx.AsyncHTTPTransport(
             trust_env=False,
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=expiry),
