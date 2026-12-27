@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import tempfile
+import unicodedata
 from pathlib import Path
 from contextlib import suppress
 from datetime import date, datetime, timedelta
@@ -483,6 +484,28 @@ async def read_course_file(request, operation):
 
 async def assignment_detail(request, operation):
     course, ident = operation.course_id, operation.assignment_id
+    if ident is None and operation.keyword:
+        def normalize(text):
+            return unicodedata.normalize("NFKC", text).casefold().strip()
+
+        key = normalize(operation.keyword)
+        if not key:
+            raise SourceError("invalid_input", "请提供非空作业标题。")
+        matches = []
+        for row in await rows(request, f"/api/v1/courses/{course}/assignments", [("include[]", "submission")]):
+            if row.get("course_id") is not None and str(row["course_id"]) != course:
+                raise changed("eLearning 返回了其他课程的作业。")
+            item = parse_item(row, "assignments", course)
+            if key in normalize(item.title):
+                matches.append(item)
+                if len(matches) > 8:
+                    break
+        if not matches:
+            return Result(status="empty", message="本课程没有匹配的作业。", items=[], fetched_at=datetime.now(TZ))
+        if len(matches) != 1:
+            return Result(status="invalid_input", message="匹配多项，请用候选作业的 id 作为 assignment_id。",
+                          items=matches[:8], truncated=len(matches) > 8)
+        ident = matches[0].id
     if ident is None:
         raise SourceError("invalid_input", "请先通过作业列表获取作业 ID。")
     resource = f"{ORIGIN}/courses/{course}/assignments/{ident}"

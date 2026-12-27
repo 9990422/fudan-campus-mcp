@@ -104,6 +104,10 @@ def semester_entries(html: str) -> tuple[str, dict]:
 
 def semester(html: str, wanted: str | None = None, *, today: CalendarDate | None = None) -> tuple[str, CalendarDate]:
     default, by_id = semester_entries(html)
+    return resolve_semester(default, by_id, wanted, today=today)
+
+
+def resolve_semester(default, by_id, wanted=None, *, today=None):
     try:
         semester_id = wanted or default
         if wanted is None:

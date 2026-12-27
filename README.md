@@ -74,7 +74,7 @@
 | `fudan_academic_overview` | `window` (`today`/`tomorrow`/`next_week`/`week`/`next_7_days`/`overdue`), `view` (`agenda`/`assignments`/`todo`), `course_keyword` | 只读 | 聚合课表、个人考试、公开排考与 eLearning 作业截止；`todo` 区分待交与待核对状态 |
 | `fudan_weekly_timetable` | `week`, `semester_id`（可选） | 只读 | 本科个人课表（按教学周与实际北京时间日期返回节次、教室） |
 | `fudan_course_exams` | `include_finished`（默认 `false`） | 只读 | 教务「我的考试」为主，并补充已核实学期的教务公开排考 PDF 条目 |
-| `fudan_jw_semesters` | 无 | 只读 | 本科教务学期列表、学期 ID、首个教学周周一与当前学期 |
+| `fudan_jw_semesters` | 可选 `refresh` | 只读 | 学期列表和当前学期 ID，附北京时间今天的教学周和起止日期，超出已知范围时不返回周次 |
 | `fudan_jw_teaching_week` | `day`（默认今天）, `semester_id` | 只读 | 按北京时间定位指定日期所属教学周及周一至周日范围 |
 | `fudan_jw_selected_courses` | `semester_id`（可选） | 只读 | 当前或指定学期已排课课程与教学班代码 |
 | `fudan_jw_lessons` | `keyword`, `semester_id`, `page`, `size` | 只读 | 本科全校开课查询（教学班 ID、教师、学分、限选/已选人数、考核方式、授课语言等） |
@@ -91,7 +91,7 @@
 | :--- | :--- | :---: | :--- |
 | `fudan_elearning_courses` | `keyword`（可选） | 只读 | 列出当前账号在 eLearning 的课程与 `course_id` |
 | `fudan_elearning_course_updates` | `course_id`, `kind` (`all`/`assignments`/`announcements`), `since`（可选） | 只读 | 查课程近期动态（默认近 7 天公告与更新作业）、全部作业或课程公告 |
-| `fudan_elearning_assignment_detail` | `course_id`, `assignment_id` | 只读 | 作业详细说明、提交方式、开放/关闭时间、可提交状态与附件 |
+| `fudan_elearning_assignment_detail` | `course_id` 或 `course_name`，搭配 `assignment_id` 或 `assignment_title` | 只读 | 用名称或 ID 一次查询作业说明、提交方式、时间与附件。关键词匹配多项时最多返回 8 个候选，不自动选择 |
 | `fudan_elearning_course_files` | `course_id`, `keyword`, `page`, `size` | 只读 | 按更新时间倒序列出课件元数据与 Canvas 预览链接 |
 | `fudan_elearning_read_file` | `course_id`、`file_id`，可选 `first_page`、`page_count` | 读取课内 PDF 的分页文本（最多 3 页、5 MiB，需服务端安装 Poppler 的 `pdftotext`；不支持 OCR） |
 
@@ -134,7 +134,7 @@
 - `fudan_venue_grab_schedule` 按场地使用日期、场馆与候选时段登记。北京时间 06:56:30 启动，07:00 放号。进入启动窗口后不再接受该批登记。
 - `fudan_venue_grab_status` 查看最近十条或指定任务。中断任务不自动重发，读取本人预约时按唯一匹配记录核对。
 - `fudan_venue_grab_cancel` 仅撤销尚未开始的本地任务。学校订单请用 `fudan_venue_cancel`。
-- 0.2.4 仍提供 41 个工具。注册时复用重复的返回模型，发布时省略 JSON Schema 自动标题，保留字段、必填项、默认值和校验条件。学期列表缓存 6 小时、教学周 30 分钟、开课目录 5 分钟、教学大纲 1 小时，按北京时间日期及专用配置隔离，传 `refresh=true` 可刷新。图书馆人数继续缓存 10 秒。以上列表和公开通知在 Linux 进程间共用同一个有界 SQLite 缓存，有效命中直接读取，未命中才按键加锁并复查。强刷失败时本次报告错误，旧记录仅在原有效期内可读；成功后原子替换，空结果或超限结果清除旧值。默认 cached 与详细 shared_entries 统一统计当前配置下有效的共享条目。无定时刷新，不保存成绩、个人课表或作业正文。
+- 0.2.5 仍提供 41 个工具。发布工具清单时，教务、茶楼、eLearning 只描述对应操作可能返回的字段，服务端仍校验完整模型。查 DDL 用 `fudan_academic_overview` 的 assignments 视图，指定作业的要求直接用详情工具。已知 ID 优先传 ID，按名称查询会在服务端读取列表。学期列表缓存 6 小时、教学周 30 分钟、开课目录 5 分钟、教学大纲 1 小时，按北京时间日期及专用配置隔离，传 `refresh=true` 可刷新。图书馆人数继续缓存 10 秒。以上列表和公开通知在 Linux 进程间共用同一个有界 SQLite 缓存，有效命中直接读取，未命中才按键加锁并复查。强刷失败时本次报告错误，旧记录仅在原有效期内可读；成功后原子替换，空结果或超限结果清除旧值。默认 cached 与详细 shared_entries 统一统计当前配置下有效的共享条目。无定时刷新，不保存成绩、个人课表或作业正文。
 - Linux 的专用目录内用权限 0600 的 `jwgl-direct.json` 复用教务域登录态，空闲窗口约 15 分钟。仅在教务实际读取成功、可延长至少 1 分钟或 Cookie 发生变化时更新。单次登录最多复用 60 分钟，同时服从学校会话实际有效期和 Cookie 到期时间。命中缓存不会延期，到期后下次访问清理。清除会话会一并移除。eLearning 已有会话可独立读取课程、课程动态和作业详情，失效后回到独占认证流程。课程动态的 `limit` 可选 1–50 条，截断时返回 `truncated=true`。
 - VPS 可用内存低于 240 MiB 时新进入的普通请求串行处理，低于 160 MiB 时暂停为普通请求新开浏览器。单个服务进程中同一只读工具在滚动 60 秒内连续三次返回 request_failed 后暂停 20 秒。场馆工具及抢场执行流程不参与上述限流。普通只读查询各阶段合计最多排队 15 秒，总执行预算（含排队）45 秒，日程汇总和文件阅读为 75 秒。取消后的清理可能另耗少量时间。状态探针、场馆、写入调用保留原有时限，不重放写入。
 - `fudan_system_status` 默认读取本地状态。可用 probe 指定 academic、library、venue、forum、ecard、elearning 或 canteen 之一进行只读实测。

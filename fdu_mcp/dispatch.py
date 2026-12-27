@@ -88,7 +88,7 @@ class CampusMCP(FastMCP):
         return await super().list_tools()
 
     async def prepare(self, *, serving=False):
-        from .schema import finish_registration
+        from .schema import finish_registration, published_result
         finish_registration()
         self._serving = serving
         # Called after module and read-only filtering, once per stdio event loop.
@@ -97,9 +97,8 @@ class CampusMCP(FastMCP):
         if serving:
             self._published = tuple(t.model_copy(update={
                 "inputSchema": wire_schema(t.inputSchema),
-                "outputSchema": wire_schema(t.outputSchema),
+                "outputSchema": published_result(t.name, wire_schema(t.outputSchema)),
             }) for t in tools)
-            tools = self._published
         self._catalog = {tool.name: tool for tool in tools}
         self._profile = asyncio.Lock()
         self._public = asyncio.Semaphore(2)
@@ -232,7 +231,7 @@ class CampusMCP(FastMCP):
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
-        return Health(status="ok", version="0.2.4", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status="ok", version="0.2.5", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)
