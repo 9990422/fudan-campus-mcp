@@ -25,6 +25,10 @@ class BrowserRequired(Exception):
     """Resume through the existing browser and sign-in path."""
 
 
+class PageRejected(SourceError):
+    """An older read endpoint can reject a larger page size."""
+
+
 class GatewayRequest:
     def __init__(self, request: http_session.Client, *, renewable=False):
         self.request = request
@@ -60,6 +64,8 @@ async def request_json(context, url, *, token=None, data=None, post=False):
             raise SourceError("request_failed", "WebVPN 返回了意外跳转。")
         if response.status == 401:
             return 401, None
+        if not post and response.status in (400, 422) and re.search(r"/holes/\d+/floors\?", url):
+            raise PageRejected("request_failed", f"茶楼楼层分页请求失败（HTTP {response.status}）。")
         if response.status not in (200, 201):
             raise SourceError("request_failed", f"茶楼 WebVPN 请求失败（HTTP {response.status}）。")
         body = await response.text()

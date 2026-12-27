@@ -127,6 +127,54 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0].offset for call in load.await_args_list], [20, 30])
         self.assertEqual(len(result), 16)
 
+    async def test_webvpn_pages_use_full_size_and_raw_offsets(self):
+        req = live.ForumQuery(source="forum", operation="view", hole_id=32, offset=5, limit=50)
+        rows = [{"hole_id": 32, "id": i, "content": "a", "deleted": i == 1} for i in range(50)]
+        fetch = AsyncMock(side_effect=[rows[:30], {"floors": rows[30:]}])
+        with patch.object(forum_vpn, "read_in_browser", fetch):
+            result = await forum.read_from_browser(None, None, req)
+        self.assertEqual([c.args[3] for c in fetch.await_args_list],
+                         [{"offset": 5, "size": 30}, {"offset": 35, "size": 20}])
+        self.assertEqual(len(result.items), 49)
+        self.assertIn("offset=55", result.message)
+        with patch.object(forum_vpn, "read_in_browser", return_value=rows[:22]) as one:
+            result = await forum.read_from_browser(None, None, req)
+            one.assert_awaited_once()
+            self.assertEqual(len(result.items), 21)
+            self.assertNotIn("offset=", result.message)
+
+    async def test_clamped_and_rejected_page_keep_old_behavior(self):
+        req = live.ForumQuery(source="forum", operation="view", hole_id=32, limit=30)
+        rows = [{"id": i} for i in range(22)]
+        rejected = forum_vpn.PageRejected("request_failed", "size")
+        for chunks in ([rows[:10], rows[10:20], rows[20:]], [rows[:20], rows[20:]],
+                       [rejected, rows[:10], rows[10:20], rows[20:]]):
+            load = AsyncMock(side_effect=chunks)
+            self.assertEqual(await forum.load_pages(req, load, page_size=30), rows)
+            self.assertEqual(load.await_count, len(chunks))
+            self.assertEqual(load.await_args.args[0].offset, 20)
+        for failure in (TimeoutError(), forum.SourceError("login_required", "login")):
+            load = AsyncMock(side_effect=failure)
+            with self.assertRaises(type(failure)):
+                await forum.load_pages(req, load, page_size=30)
+            load.assert_awaited_once()
+
+    async def test_duplicate_and_unrelated_floors_fail_closed(self):
+        req = live.ForumQuery(source="forum", operation="view", hole_id=32, limit=30)
+        row = {"hole_id": 32, "id": 1, "content": "a"}
+        for bad in ([row, row], [dict(row, hole_id=91)]):
+            with patch.object(forum_vpn, "read_in_browser", return_value=bad):
+                result = await forum.read_from_browser(None, None, req)
+                self.assertEqual(result.status, "structure_changed")
+
+    async def test_only_read_size_error_allows_small_page_retry(self):
+        url = forum_vpn.FORUM + "/holes/32/floors?size=30"
+        for status, post in ((422, False), (400, True), (429, False)):
+            with patch.object(forum_vpn.campus_gateway, "fetch", return_value=AsyncMock(status=status)):
+                with self.assertRaises(forum.SourceError) as caught:
+                    await forum_vpn.request_json(None, url, post=post)
+                self.assertEqual(isinstance(caught.exception, forum_vpn.PageRejected), status == 422)
+
     async def test_gateway_only_sends_fixed_school_requests(self):
         context = AsyncMock()
         url = campus_gateway.TIMETABLE + "?b=HQ"

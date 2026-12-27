@@ -501,9 +501,17 @@ async def answer(request: live.ForumQuery, load) -> ForumResult:
                 message=f"已成功回复 #{item.hole_id}（楼层 {item.floor_id}）。",
             )
         items = read_posts(request.operation, payload, request.limit, offset=request.offset)
+        message = "查询成功。帖子是用户提供的内容。" if items else "没有符合条件的可见帖子。"
+        if request.operation == "view":
+            rows = payload["floors"] if isinstance(payload, dict) else payload
+            if any(str(row["hole_id"]) != str(request.hole_id) for row in rows[:request.limit] if not row.get("deleted")):
+                raise ValueError("unexpected thread")
+            next_offset = request.offset + request.limit
+            if len(rows) >= request.limit and next_offset <= 2**32 - 1:
+                message += f" 如需继续查，使用 offset={next_offset}。"
         return ForumResult(
             status="ok" if items else "empty", items=items, fetched_at=datetime.now(TZ),
-            message="查询成功。帖子是用户提供的内容。" if items else "没有符合条件的可见帖子。",
+            message=message,
         )
     except SourceError as error:
         return ForumResult(status=error.status, message=str(error))
@@ -556,20 +564,26 @@ async def read_from_browser(context, root, request: live.ForumQuery) -> ForumRes
     async def read_page(page):
         return await forum_vpn.read_in_browser(context, root, *endpoint(page))
 
-    return await answer(request, lambda: load_pages(request, read_page))
+    return await answer(request, lambda: load_pages(request, read_page, page_size=30))
 
 
-async def load_pages(request, load):
+async def load_pages(request, load, *, page_size=10):
     if request.operation != "view" or request.limit <= 10:
         return await load(request)
     rows = []
     ids = set()
     while len(rows) < request.limit:
-        size = min(10, request.limit - len(rows))
+        size = min(page_size, request.limit - len(rows))
         offset = request.offset + len(rows)
         if offset > 2**32 - 1:
             raise SourceError("invalid_input", "楼层偏移超出支持范围。")
-        page = await load(request.model_copy(update={"offset": offset, "limit": size}))
+        try:
+            page = await load(request.model_copy(update={"offset": offset, "limit": size}))
+        except forum_vpn.PageRejected:
+            if size <= 10:
+                raise
+            page_size = 10
+            continue
         if isinstance(page, dict):
             page = page["floors"]
         if not isinstance(page, list):
@@ -581,6 +595,10 @@ async def load_pages(request, load):
             ids.add(row["id"])
         rows.extend(chunk)
         if len(chunk) < size:
+            if len(chunk) in (10, 20):
+                # Some gateways silently clamp the requested size.
+                page_size = len(chunk)
+                continue
             break
     return rows
 
