@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -142,6 +142,36 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
                 performance.record(self.root,(self.name,stamp,"ok",ms,10,50,mode,0,0,0,0))
         row = performance.history(self.root, 1)[self.name]
         self.assertEqual((row["calls"],row["p50_ms"],row["p95_ms"]), (4,30,60))
+
+    def test_idle_comparison_ignores_cache_and_coalesced_waits(self):
+        now = datetime.now(parsers.TZ)
+        for ago, mode, status, ms in [
+            (200, "http", "ok", 800), (110, "shared_cache", "ok", 1), (105, "live", "invalid_input", 1),
+            (101, "queue", "queue_timeout", 15000), (100, "http", "ok", 1500),
+            (95, "joined", "ok", 600), (90, "http", "empty", 200), (79, "browser", "ok", 350),
+            (2, "shared_cache", "ok", 1),
+        ]:
+            at = (now - timedelta(seconds=ago)).isoformat(timespec="milliseconds")
+            performance.record(self.root, ("sample", at, status, ms, 10, 42, mode, 0, 1, 20, 0))
+        row = performance.history(self.root, 1)["sample"]
+        self.assertEqual((row["after_idle"]["calls"], row["after_idle"]["p50_ms"]), (1, 1490))
+        self.assertEqual((row["repeat"]["calls"], row["repeat"]["p50_ms"], row["repeat"]["p95_ms"]),
+                         (2, 190, 340))
+        self.assertNotIn("repeat", performance.history(self.root)["sample"])
+
+    def test_single_or_corrupt_samples_are_not_classified(self):
+        for stamp in ("2026-01-01T00:00:00+08:00", "bad", "2026-01-01T00:02:00+08:00"):
+            event = ("tool", stamp, "ok", 1, 0, 0, "http", 0, 1, 0, 0)
+            self.assertFalse(performance._timing_groups([event]))
+        self.assertFalse(performance._timing_groups([event, (None, "bad", "ok"), event]))
+
+    def test_service_memory_components_do_not_double_count_subfields(self):
+        with patch.object(Path, "read_text", side_effect=[
+                "0::/system.slice/test.service", "16384", "anon 10240\nfile 4096\nshmem 512\nkernel 2048\n"]):
+            self.assertEqual(performance.service_memory(), {
+                "service_memory_kib": 16, "service_anon_kib": 10, "service_file_kib": 4, "service_kernel_kib": 2})
+        with patch.object(Path, "read_text", return_value="0::/"):
+            self.assertEqual(performance.service_memory(), {"service_memory_kib": None})
 
     def test_summary_matches_detailed_history(self):
         at = datetime.now(parsers.TZ).isoformat()

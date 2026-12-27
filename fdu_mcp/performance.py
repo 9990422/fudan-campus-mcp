@@ -80,6 +80,32 @@ def _summary(db, since):
             for name, at, status, ms, queue, size, mode, n, mean, errors, good in rows}
 
 
+def _timing_groups(live):
+    """Durations for successful calls with a known previous execution of this tool."""
+    groups = defaultdict(list)
+    previous = None
+    for row in reversed(live):
+        if row[2] == "invalid_input":
+            continue
+        try:
+            at = datetime.fromisoformat(row[1])
+            if previous and row[2] in ("ok", "empty"):
+                gap = (at - previous).total_seconds() - row[3] / 1000
+                if gap >= -1:  # old entries have only second resolution
+                    groups["after_idle" if gap >= 60 else "repeat"].append(row)
+            previous = at
+        except (ValueError, TypeError, OverflowError):
+            previous = None
+    result = {}
+    for label, group in groups.items():
+        timings = sorted(max(0, r[3] - r[4]) for r in group)
+        last = group[-1]
+        result[label] = dict(calls=len(group), last_ms=last[3], mode=last[6], login_ms=last[10],
+                             p50_ms=timings[ceil(len(group)*.5)-1], p95_ms=timings[ceil(len(group)*.95)-1],
+                             login_calls=sum(r[10] > 0 for r in group))
+    return result
+
+
 def history(root, days=None):
     path = root / JOURNAL
     if not path.exists():
@@ -109,12 +135,7 @@ def history(root, days=None):
                                          browser_launches=event[7], requests=event[8],
                                          network_ms=event[9], login_ms=event[10])
                 info["login_calls"] = sum(r[10] > 0 for r in live)
-            after_idle = [cur for cur, prev in zip(events, events[1:])
-                          if (datetime.fromisoformat(cur[1]) - datetime.fromisoformat(prev[1])).total_seconds()
-                          >= 60 + cur[3] / 1000]
-            if after_idle:
-                info["after_idle"] = dict(calls=len(after_idle), last_ms=after_idle[0][3],
-                                          mode=after_idle[0][6], login_ms=after_idle[0][10])
+            info.update(_timing_groups(live))
             hits = sum(r[6] in ("cache","shared_cache") for r in events)
             info.update(live_calls=len(live), cache_hits=hits, cache_pct=round(100*hits/len(events),1),
                         joined=sum(r[6]=="joined" for r in events),
@@ -135,12 +156,18 @@ def history(root, days=None):
     return result
 
 
-def cgroup_memory_kib():
+def service_memory():
     """Only report this service cgroup, never the whole host."""
+    info = {"service_memory_kib": None}
     try:
         path = Path("/proc/self/cgroup").read_text().split("0::/",1)[1].splitlines()[0]
         if path.endswith(".service"):
-            return int((Path("/sys/fs/cgroup") / path / "memory.current").read_text()) // 1024
+            root = Path("/sys/fs/cgroup") / path
+            info["service_memory_kib"] = int((root / "memory.current").read_text()) // 1024
+            for line in (root / "memory.stat").read_text().splitlines():
+                key, _, value = line.partition(" ")
+                if key in {"anon", "file", "kernel"}:
+                    info[f"service_{key}_kib"] = int(value) // 1024
     except (OSError, IndexError, ValueError):
         pass
-    return None
+    return info
