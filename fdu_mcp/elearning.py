@@ -1,5 +1,6 @@
 """Read the school's Canvas with the deployment's own UIS session."""
 import asyncio
+import heapq
 import json
 import re
 import shutil
@@ -631,6 +632,35 @@ async def course_updates(request, operation):
                   items=items[:50] if available else None, sources=reports, truncated=len(items) > 50)
 
 
+async def _announcement_items(stream, course, limit):
+    """Preserve order on ties, retaining only bodies which can still be returned."""
+    items, bodies = [], []
+
+    async def render():
+        if bodies:
+            excerpts = await asyncio.to_thread(lambda: [announcement_excerpt(body) for _, _, body in bodies])
+            for (_, item, _), excerpt in zip(bodies, excerpts):
+                item.excerpt = excerpt
+            bodies.clear()
+
+    async for row in stream:
+        item = parse_item(row, "announcements", course, extract=False)
+        key = (item.posted_at is not None, item.posted_at, -len(items))
+        items.append(item)
+        candidate = (key, item, row.get("message"))
+        if limit is None:
+            bodies.append(candidate)
+            if len(bodies) == 100:
+                await render()
+        elif len(bodies) < limit:
+            heapq.heappush(bodies, candidate)
+        else:
+            heapq.heappushpop(bodies, candidate)
+    await render()
+    items.sort(key=lambda item: (item.posted_at is not None, item.posted_at), reverse=True)
+    return items
+
+
 async def read(request, operation: live.ElearningQuery):
     course = operation.course_id
     kind = operation.operation
@@ -652,19 +682,11 @@ async def read(request, operation: live.ElearningQuery):
         path, params = "/api/v1/announcements", [("context_codes[]", f"course_{course}")]
         if operation.since:
             params.append(("start_date", operation.since))
-    data = await rows(request, path, params)
+    stream = iter_rows(request, path, params)
     if kind == "announcements":
-        # Canvas pages need not be ordered. Validate even the non-visible rows.
-        pairs = [(parse_item(row, kind, course, extract=False), row.get("message")) for row in data]
-        pairs.sort(key=lambda pair: (pair[0].posted_at is not None, pair[0].posted_at), reverse=True)
-        visible = pairs[:operation.excerpt_limit]
-        if visible:
-            excerpts = await asyncio.to_thread(lambda: [announcement_excerpt(body) for _, body in visible])
-            for (item, _), excerpt in zip(visible, excerpts):
-                item.excerpt = excerpt
-        items = [item for item, _ in pairs]
+        items = await _announcement_items(stream, course, operation.excerpt_limit)
     else:
-        items = [parse_item(row, kind, course) for row in data]
+        items = [parse_item(row, kind, course) async for row in stream]
     if kind == "assignments":
         items.sort(key=lambda item: (item.due_at is None, item.due_at))
     return Result(status="ok" if items else "empty", message="查询成功。" if items else "此范围没有数据。",

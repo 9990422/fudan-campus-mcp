@@ -29,10 +29,13 @@ class DeadlineTests(IsolatedAsyncioTestCase):
     async def test_disagreement_or_missing_id_uses_full_list(self):
         for result in ([], [dict(self.row, course_id=4)], [dict(self.row, due_at=None)],
                        [self.row, self.row], parsers.SourceError("unsupported", "no filter")):
-            with patch.object(elearning, "rows", side_effect=[result, [self.row]]) as rows:
+            first = result if isinstance(result, Exception) else (result, "")
+            with patch.object(elearning, "fetch_json", side_effect=[first, ([self.row], "")]) as fetch:
                 items = await elearning.deadline_items(None, self.operation, {"10": self.when})
                 self.assertEqual([item.id for item in items], ["10"])
-                self.assertEqual(rows.await_args.args[2], [("include[]", "submission")])
+                self.assertEqual(fetch.await_count, 2)
+                self.assertIn("include%5B%5D=submission",fetch.await_args.args[1])
+                self.assertNotIn("assignment_ids",fetch.await_args.args[1])
 
     async def test_failed_or_logged_out_is_not_replayed(self):
         for status in ("login_required", "request_failed"):
