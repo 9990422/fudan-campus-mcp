@@ -150,7 +150,7 @@ async def fudan_academic_overview(
     view: Literal["agenda", "todo", "assignments"] = "agenda",
     course_keyword: ForumKeyword | None = None,
 ) -> overview.Result:
-    """查 DDL 优先 assignments（含已交，仅有截止日期的作业，不查教务）。todo 查本周待办及考试，agenda 默认今天。overdue 查近 30 天逾期。支持课程名/代码，返回详情所需 ID。"""
+    """查 DDL 直接用 view=assignments，可传课名或代码，无需先查课程。含已交，仅列有截止日期的作业，返回详情 ID。todo 查本周待办和考试，agenda 默认今天。window=overdue 查近 30 天逾期。"""
     result = await overview.query(live.OverviewQuery(
         source="overview", window=window or ("today" if view == "agenda" else "week"),
         assignments_only=view == "assignments", course_keyword=course_keyword,
@@ -173,7 +173,7 @@ async def fudan_academic_overview(
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_jw_semesters(refresh: StrictBool = False) -> academic.Result:
-    """一次查学期列表、当前学期 ID 和今天的教学周。指定日期用 jw_teaching_week。缓存 6 小时。"""
+    """一次获取学期列表、当前学期 ID 和今日教学周。仅查指定日期用 jw_teaching_week。缓存 6 小时。"""
     return await academic.query(live.AcademicQuery(source="academic", operation="semesters"))
 
 
@@ -218,7 +218,7 @@ async def fudan_jw_teaching_week(
 
 @server.tool(annotations=READ_ONLY)
 async def fudan_elearning_courses(keyword: ForumKeyword | None = None) -> elearning.Result:
-    """列出当前课程 ID，可按名称或代码筛选。查 DDL 直接用 academic_overview。"""
+    """列出当前课程和 ID，可按名称或代码筛选。查 DDL、作业详情或课程动态可直接按课名查，无需先调用此工具。"""
     result = await elearning.query(live.ElearningQuery(source="elearning", operation="courses"))
     if keyword and result.items:
         result.items = [row for row in result.items if overview.matches_course(keyword, row.title, row.course_code)]

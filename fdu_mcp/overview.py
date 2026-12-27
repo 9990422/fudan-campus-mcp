@@ -1,6 +1,7 @@
 """A dated agenda combining school sources without hiding partial failures."""
 
 import asyncio
+import hashlib
 import json
 import unicodedata
 from contextlib import suppress
@@ -10,7 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from . import browser, elearning, http_session, live, parsers as p, published_exams, services
+from . import browser, elearning, http_session, live, parsers as p, published_exams, runtime, services
 
 ASSIGNMENTS = "复旦 eLearning · 作业截止"
 ASSIGNMENT_BUDGET = 18
@@ -115,6 +116,27 @@ def matches_course(keyword, *values):
     return any(normalize(keyword) in normalize(value) for value in values)
 
 
+_course_index = None
+COURSE_TTL = 90
+
+
+async def _ddl_courses(context, operation, keyword):
+    """One in-memory index for a single snapshot. Never cache submissions or DDLs."""
+    global _course_index
+    key = getattr(context, "course_key", None)
+    loop = asyncio.get_running_loop()
+    if key is not None and _course_index is not None:
+        owner, until, courses = _course_index
+        if owner == key and loop.time() < until:
+            if not keyword or any(matches_course(keyword, c.title, c.course_code) for c in courses.items):
+                return courses
+        _course_index = None
+    courses = await elearning.read(context.request, operation)
+    if key is not None and courses.status == "ok" and courses.items and len(courses.items) <= 128:
+        _course_index = (key, loop.time() + COURSE_TTL, courses)
+    return courses
+
+
 async def deadlines(context, root, start, end, *, saved_session=False, keyword=None):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ASSIGNMENT_BUDGET
@@ -126,7 +148,7 @@ async def deadlines(context, root, start, end, *, saved_session=False, keyword=N
     operation = live.ElearningQuery(source="elearning", operation="courses")
     async with asyncio.timeout_at(deadline):
         if saved_session:
-            courses = await elearning.read(context.request, operation)
+            courses = await _ddl_courses(context, operation, keyword)
         else:
             courses = await elearning.in_browser(context, root, operation)
 
@@ -247,7 +269,8 @@ async def assignment_source(context, root, start, end, *, saved_session=False, k
 async def saved_assignment_source(root, start, end, *, keyword=None):
     snapshot = root / elearning.SESSION_FILE
     try:
-        saved = json.loads(snapshot.read_text(encoding="utf-8"))
+        original = snapshot.read_bytes()
+        saved = json.loads(original)
         cookies = elearning.canvas_cookies(saved["cookies"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -258,8 +281,11 @@ async def saved_assignment_source(root, start, end, *, keyword=None):
             storage_state={"cookies": cookies, "origins": []}, scope=("elearning", root),
         )
         try:
-            context = SimpleNamespace(request=request)
+            key = (root, hashlib.sha256(original).digest()) if runtime.managed.get() else None
+            context = SimpleNamespace(request=request, course_key=key)
             entries, reports = await assignment_source(context, root, start, end, saved_session=True, keyword=keyword)
+            if not snapshot.exists() or snapshot.read_bytes() != original:
+                return None
             if reports[0].status == "login_required":
                 return None
             if reports[0].status in {"ok", "empty"}:

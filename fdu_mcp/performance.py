@@ -103,6 +103,18 @@ def history(root, days=None):
                                   ("cache","shared_cache","joined")), None))
         if days:
             timings = sorted(max(0, r[3]-r[4]) for r in live)
+            if live:
+                event = live[0]
+                info["last_live"] = dict(at=event[1], total_ms=event[3], queue_ms=event[4],
+                                         browser_launches=event[7], requests=event[8],
+                                         network_ms=event[9], login_ms=event[10])
+                info["login_calls"] = sum(r[10] > 0 for r in live)
+            after_idle = [cur for cur, prev in zip(events, events[1:])
+                          if (datetime.fromisoformat(cur[1]) - datetime.fromisoformat(prev[1])).total_seconds()
+                          >= 60 + cur[3] / 1000]
+            if after_idle:
+                info["after_idle"] = dict(calls=len(after_idle), last_ms=after_idle[0][3],
+                                          mode=after_idle[0][6], login_ms=after_idle[0][10])
             hits = sum(r[6] in ("cache","shared_cache") for r in events)
             info.update(live_calls=len(live), cache_hits=hits, cache_pct=round(100*hits/len(events),1),
                         joined=sum(r[6]=="joined" for r in events),

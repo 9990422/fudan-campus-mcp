@@ -175,7 +175,8 @@ class CampusMCP(FastMCP):
             schema = tool.outputSchema
             data = compact(data, schema, schema.get("$defs", {}))
         encoded = to_json(data)
-        mode = data.get("transport") or ("browser" if stats.browser else "http" if stats.requests else "live")
+        mode = data.get("transport") or ("browser" if stats.browser else
+                                         "http" if stats.requests or stats.login_ms else "live")
         await self.record(name, start, acquired, data.get("status"), len(encoded), mode, stats)
         return [TextContent(type="text", text=encoded.decode())], data
 
@@ -231,7 +232,7 @@ class CampusMCP(FastMCP):
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
-        return Health(status="ok", version="0.2.6", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status="ok", version="0.2.7", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)
@@ -278,11 +279,15 @@ class CampusMCP(FastMCP):
                 raise ToolError("refresh 必须为布尔值。")
         fields = tool.inputSchema["properties"]
         canonical = arguments or {}
-        if name in public_cache.TTL:
+        if name in public_cache.TTL or name == "fudan_academic_overview":
             # Match explicit defaults and omitted arguments; never conflate True and 1.
             canonical = {k:v for k,v in canonical.items()
                          if "default" not in fields[k] or type(v) is not type(fields[k]["default"])
                          or v != fields[k]["default"]}
+            if name == "fudan_academic_overview":
+                default_window = "today" if canonical.get("view", "agenda") == "agenda" else "week"
+                if canonical.get("window") == default_window:
+                    canonical.pop("window")
         key = (name, json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
         flight = (self._generation, key, refresh)
         if flight in self._pending:

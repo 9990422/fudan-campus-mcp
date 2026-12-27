@@ -20,7 +20,7 @@ QUERY_LOCK = asyncio.Lock()
 # A short-lived direct session is shared only inside the private Linux profile.
 _JWGL_HOST = urlsplit(b.JWGL).hostname
 _JWGL_COOKIE_DOMAINS = {_JWGL_HOST, "fudan.edu.cn"}
-_JWGL_SESSION_TTL = 15 * 60
+_JWGL_SESSION_TTL = 30 * 60
 _JWGL_MAX_AGE = 60 * 60
 
 
@@ -65,8 +65,9 @@ def _jwgl_cookies(cookies):
     ]
 
 
-async def _read_portal_http(client, snapshot, root, request, reader):
-    result = await reader(SimpleNamespace(request=client), root, request, api_only=True)
+async def _read_portal_http(client, snapshot, root, request, reader, *, verified_page=None):
+    context = SimpleNamespace(request=client, verified_page=verified_page)
+    result = await reader(context, root, request, api_only=True)
     if result.status == "login_required":
         return None
     if result.status in {"ok", "empty"}:
@@ -176,11 +177,13 @@ async def read_with_jwgl_session(root, request, reader):
     _jwgl_session = None
     if key is not None and render_cookies is None:
         async with jwgl_cas.new_client(scope=("jwgl", root)) as client:
-            cookies = await jwgl_cas.establish(root, client)
-            if cookies:
+            authenticated = await jwgl_cas.establish(root, client)
+            if authenticated:
+                cookies, verified_page = authenticated
                 snapshot = _JwglSession(key, monotonic() + _JWGL_SESSION_TTL, http_cookies=cookies)
                 try:
-                    result = await _read_portal_http(client, snapshot, root, request, reader)
+                    result = await _read_portal_http(client, snapshot, root, request, reader,
+                                                     verified_page=verified_page)
                 except BrowserNeeded:
                     render_cookies = snapshot.for_browser()
                 else:
@@ -209,6 +212,10 @@ async def read_with_jwgl_session(root, request, reader):
 
 async def timetable_page(context, page, base: str, *, root=None):
     url = base + b.TIMETABLE_PATH
+    if page is None and url == jwgl_cas.TIMETABLE and isinstance(context, SimpleNamespace):
+        verified = vars(context).pop("verified_page", None)
+        if verified:
+            return verified
     try:
         html = await b.get_body(context, url, url)
     except p.SourceError as error:

@@ -159,7 +159,8 @@ async def _authenticate(client, account, marker):
     if not cookies:
         raise browser.login_required()
     marker.unlink(missing_ok=True)
-    return cookies
+    # Keep the verified page only for the reader that requested this login.
+    return cookies, verified.text
 
 
 async def establish(root, client):
