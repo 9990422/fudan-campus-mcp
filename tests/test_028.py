@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
@@ -114,6 +115,42 @@ class TermCacheTests(IsolatedAsyncioTestCase):
                 _, data = await app.server.call_tool(name, {})
                 self.assertEqual((data["semester_id"], data["week"]), ("7", 2))
         self.assertNotIn(b"private page", (self.root / public_cache.DATABASE).read_bytes())
+
+    async def test_live_table_reuses_only_default_term_and_never_caches_table(self):
+        services._seed_terms(self.root, self.scope, self.terms, self.now)
+        self.addCleanup(runtime.managed.reset, runtime.managed.set(True))
+        ctx = SimpleNamespace()
+        with patch.object(services, "timetable_terms", return_value=self.terms) as terms, \
+                patch.object(browser, "get_body", side_effect=[
+                    '{"studentTableVms":[{"id":11}]}', '{"studentTableVms":[{"id":22}]}']) as get:
+            for ident in (11, 22):
+                table, sid, _ = await services.timetable_data(ctx, None, browser.JWGL, root=self.root)
+                self.assertEqual((table["id"], sid), (ident, "7"))
+            self.assertEqual(get.await_count, 2)
+            self.assertTrue(get.await_args.args[1].endswith("/semester/7/print-data"))
+            self.assertEqual((await services._table_term(ctx, None, browser.JWGL, None, self.root,
+                                                         infer_week=True))[2], 2)
+            terms.assert_not_awaited()
+            for page, wanted, verified in [(object(), None, None), (None, "7", None), (None, None, "page")]:
+                await services._table_term(SimpleNamespace(verified_page=verified), page, browser.JWGL, wanted, self.root)
+            self.assertEqual(terms.await_count, 3)
+        self.assertNotIn(b"studentTableVms", (self.root / public_cache.DATABASE).read_bytes())
+
+    def test_uncertain_or_stale_metadata_is_ignored(self):
+        result = academic.semester_result(*self.terms, self.now)
+        body = result.model_dump(mode="json")
+        term = body["semesters"][0]
+        for data in (dict(body, week=20), dict(body, day="2001-01-01"),
+                     dict(body, fetched_at=(self.now - timedelta(hours=7)).isoformat()),
+                     dict(body, semesters=[term, term]), dict(body, semesters=[]),
+                     dict(body, semesters=[dict(term, current=False)]),
+                     dict(body, semesters=[dict(term, end_date="2001-01-01")])):
+            with patch.object(public_cache, "exchange", return_value=("", data)):
+                self.assertIsNone(services._cached_term(self.root))
+        services._seed_terms(self.root, self.scope, self.terms, self.now)
+        self.assertIsNotNone(services._cached_term(self.root))
+        browser.save_routes(self.root, {"jwgl": browser.JWGL, "test": "updated"})
+        self.assertIsNone(services._cached_term(self.root))
 
     def test_seed_preserves_fresh_values_and_profile_boundary(self):
         services._seed_terms(self.root, "changed", self.terms, self.now)

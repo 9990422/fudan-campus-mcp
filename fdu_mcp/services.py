@@ -252,10 +252,55 @@ async def timetable_terms(context, page, base, *, root=None):
     return terms
 
 
-async def timetable_data(context, page, base: str, wanted: str | None = None, *, root=None):
+def _cached_term(root):
+    """Only use an unambiguous, current term for a subsequent live print-data request."""
+    from . import academic
+    name = "fudan_jw_semesters"
+    with suppress(OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
+        scope = public_cache.academic_scope(root)
+        if not scope:
+            return None
+        hit = public_cache.exchange(root, (name, "{}"), ttl=public_cache.TTL[name], scope=scope)
+        if not hit or public_cache.academic_scope(root) != scope:
+            return None
+        result = academic.Result.model_validate(hit[1])
+        now = datetime.now(p.TZ)
+        if (not result.fetched_at or result.day != now.date() or result.fetched_at.date() != result.day
+                or not 0 <= (now - result.fetched_at).total_seconds() < public_cache.TTL[name]):
+            return None
+        terms = result.semesters or []
+        current, = [term for term in terms if term.current]
+        start = current.teaching_start
+        if (current.id != result.semester_id or not current.id.isascii() or not current.id.isdigit()
+                or not start or start.weekday() != 0 or start > result.day
+                or any(t is not current and t.teaching_start and start <= t.teaching_start <= result.day
+                       for t in terms)):
+            return None
+        week = academic.week_result(result.day, current.id, start, current.end_date).week
+        if week and week <= 53 and week == result.week:
+            return current.id, start, week
+    return None
+
+
+async def _table_term(context, page, base, wanted, root, *, infer_week=False):
+    if (wanted is None and page is None and root and runtime.managed.get() and base == b.JWGL
+            and not getattr(context, "verified_page", None)):
+        hit = await asyncio.to_thread(_cached_term, root)
+        if hit:
+            return hit
     terms = await timetable_terms(context, page, base, root=root)
+    if infer_week:
+        from .academic import week_from_terms
+        current = week_from_terms(*terms, datetime.now(p.TZ).date(), wanted)
+        if current.week is None or current.week > 53:
+            return current.semester_id, None, None
+        return *p.resolve_semester(*terms, current.semester_id), current.week
+    return *p.resolve_semester(*terms, wanted), None
+
+
+async def timetable_data(context, page, base: str, wanted: str | None = None, *, root=None):
+    semester_id, monday, _ = await _table_term(context, page, base, wanted, root)
     url = base + b.TIMETABLE_PATH
-    semester_id, monday = p.resolve_semester(*terms, wanted)
     body = await b.get_body(context, f"{url}/semester/{semester_id}/print-data", url)
     return p.student_table(body), semester_id, monday
 
@@ -285,14 +330,11 @@ async def read_from_browser(context, root, request: live.Query, *, api_only=Fals
         if source == p.COURSES:
             week = request.week
             if week is None:
-                from .academic import week_from_terms
-                terms = await timetable_terms(context, page, base, root=root)
-                current = week_from_terms(*terms, datetime.now(p.TZ).date(), request.wanted)
-                if current.week is None or current.week > 53:
-                    return p.Result(status="empty", source=source, items=[], semester_id=current.semester_id,
+                semester_id, monday, week = await _table_term(
+                    context, page, base, request.wanted, root, infer_week=True)
+                if week is None:
+                    return p.Result(status="empty", source=source, items=[], semester_id=semester_id,
                                     message="今天不在可查询的教学周范围内。", fetched_at=datetime.now(p.TZ))
-                week = current.week
-                semester_id, monday = p.resolve_semester(*terms, current.semester_id)
                 url = base + b.TIMETABLE_PATH
                 table = p.student_table(await b.get_body(context, f"{url}/semester/{semester_id}/print-data", url))
             else:
