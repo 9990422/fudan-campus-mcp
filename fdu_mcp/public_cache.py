@@ -1,9 +1,10 @@
 """Bounded list cache. No grades, personal schedules, coursework or raw keys."""
-from contextlib import closing
+import asyncio
+from contextlib import AsyncExitStack, closing, suppress
 import hashlib
 import json
 from datetime import datetime
-from . import browser, parsers, runtime
+from . import browser, parsers, performance, runtime
 import sqlite3
 from time import time
 
@@ -80,6 +81,40 @@ def key_slot(root, key):
     # A bounded number of stripes avoids leaving one file per query.
     stripe = hashlib.sha256(repr(key).encode()).digest()[0] % 16
     return runtime.slot(root, f"list-{stripe}")
+
+
+async def read_index(name, identity, refresh, model, load):
+    """Share only parsed public indexes. Failed loads never renew old data."""
+    if not runtime.managed.get() or name not in NAMES:
+        return await load()
+    root = browser.state_dir()
+    key = (name, "index-v1:" + identity)
+
+    async def lookup():
+        if not refresh:
+            with suppress(sqlite3.Error, OSError, ValueError, TypeError):
+                hit = await asyncio.to_thread(exchange, root, key, ttl=TTL[name])
+                if hit:
+                    page = model.model_validate(hit[1])
+                    stats = performance.activity.get()
+                    if stats is not None:
+                        stats.page_cache_hits += 1
+                    return page
+
+    page = await lookup()
+    if page is not None:
+        return page
+    async with AsyncExitStack() as leases:
+        async with runtime.wait_budget():
+            await leases.enter_async_context(key_slot(root, key))
+        page = await lookup()
+        if page is not None:
+            return page
+        page = await load()
+        with suppress(sqlite3.Error, OSError):
+            await asyncio.to_thread(exchange, root, key, page.model_dump_json(), TTL[name],
+                                    invalidate=not page.items)
+        return page
 
 
 def count(root):

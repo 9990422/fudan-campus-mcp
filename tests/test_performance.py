@@ -1,4 +1,5 @@
 import asyncio
+import httpx
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +22,8 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.server.prepare)
         self.name = "fudan_jw_notices"
         self.notice = notices.Result(status="ok", message="public", fetched_at=datetime.now(parsers.TZ))
+        self.page = notices.Page(fetched_at=self.notice.fetched_at, items=[
+            notices.Notice(date="2026-12-01", title="公开通知", url=notices.INDEX + "a.htm")])
 
     async def test_no_writes_by_default(self):
         await self.server.prepare()
@@ -30,7 +33,7 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cross_connection_refresh_and_private_inputs(self):
         args = {"keyword":"sensitive-term"}
-        with patch.object(notices, "query", return_value=self.notice) as upstream:
+        with patch.object(notices, "_fetch_page", return_value=self.page) as upstream:
             first = await self.server.call_tool(self.name, args)
             await self.server.prepare(serving=True)
             second = await self.server.call_tool(self.name, args)
@@ -51,15 +54,16 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["recent"][self.name]["live_calls"], 2)
 
     async def test_refresh_empty_invalidates_old_list(self):
-        with patch.object(notices, "query", side_effect=[self.notice, notices.Result(status="empty",message="empty"), self.notice]) as upstream:
+        with patch.object(notices, "_fetch_page", side_effect=[
+                self.page, self.page.model_copy(update={"items":[]}), self.page]) as upstream:
             await self.server.call_tool(self.name, {})
             await self.server.call_tool(self.name, {"refresh":True})
             await self.server.call_tool(self.name, {})
             self.assertEqual(upstream.await_count, 3)
 
     async def test_failure_keeps_old_cache_without_extending_it(self):
-        failed = notices.Result(status="request_failed",message="timeout")
-        with patch.object(notices,"query",side_effect=[self.notice,failed,self.notice]) as fetch, \
+        failed = httpx.ReadTimeout("timeout")
+        with patch.object(notices,"_fetch_page",side_effect=[self.page,failed,self.page]) as fetch, \
                 patch.object(public_cache,"time",return_value=100) as clock:
             original = await self.server.call_tool(self.name,{})
             clock.return_value = 150
@@ -78,9 +82,9 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         async def stalled(*args):
             ready.set()
             await asyncio.Event().wait()
-        with patch.object(notices,"query",return_value=self.notice):
+        with patch.object(notices,"_fetch_page",return_value=self.page):
             before = await self.server.call_tool(self.name,{})
-        with patch.object(notices,"query",side_effect=stalled):
+        with patch.object(notices,"_fetch_page",side_effect=stalled):
             task = asyncio.create_task(self.server.call_tool(self.name,{"refresh":True}))
             try:
                 await asyncio.wait_for(ready.wait(),2)
@@ -92,11 +96,45 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(before,await self.server.call_tool(self.name,{}))
 
     async def test_oversized_refresh_invalidates(self):
-        large = self.notice.model_copy(update={"message":"超"*12000})
-        with patch.object(notices,"query",side_effect=[self.notice,large]):
+        large = self.page.model_copy(deep=True)
+        large.items[0].title = "超"*12000
+        with patch.object(notices,"_fetch_page",side_effect=[self.page,large]):
             await self.server.call_tool(self.name,{})
             await self.server.call_tool(self.name,{"refresh":True})
         self.assertEqual(public_cache.count(self.root),0)
+
+    async def test_filter_changes_read_only_missing_pages(self):
+        head = self.page.model_copy(update={"next_url":notices.INDEX+"list2.htm"})
+        tail = self.page.model_copy(deep=True)
+        tail.items[0].title = "第二页公告"
+        tail.items[0].url += "2"
+        with patch.object(notices, "_fetch_page", side_effect=[head, tail]) as fetch:
+            _, first = await self.server.call_tool(self.name, {"limit":1})
+            _, filtered = await self.server.call_tool(self.name, {"keyword":"二页"})
+            self.assertEqual(filtered["items"][0]["title"], "第二页公告")
+            self.assertEqual(filtered["pages_scanned"], 2)
+            with patch.object(notices.http_session, "direct_client", side_effect=AssertionError):
+                _, result = await self.server.call_tool(self.name, {"since":"2026-12-02", "pages":1})
+                self.assertEqual(result["status"], "empty")
+                self.assertEqual(result["fetched_at"], first["fetched_at"])
+            self.assertEqual(fetch.await_count, 2)
+
+    async def test_new_front_page_invalidates_older_continuation(self):
+        old = self.page.model_copy(update={"next_url":notices.INDEX+"list2.htm"})
+        new = old.model_copy(update={"fetched_at":old.fetched_at + timedelta(seconds=1)})
+        with patch.object(notices, "_fetch_page", side_effect=[old,self.page,new,self.page]) as fetch:
+            for args in ({},{"refresh":True,"pages":1},{}):
+                await self.server.call_tool(self.name, args)
+            self.assertEqual(fetch.await_count,4)
+
+    async def test_invalid_cached_next_link_is_never_followed(self):
+        bad = self.page.model_copy(update={"next_url":"https://example.org/gzdt/list2.htm"})
+        key = (self.name,"index-v1:"+notices.INDEX+"list.htm")
+        public_cache.exchange(self.root,key,bad.model_dump_json(),90)
+        with patch.object(notices, "_fetch_page", return_value=self.page) as fetch:
+            await self.server.call_tool(self.name,{})
+            fetch.assert_awaited_once()
+            self.assertEqual(fetch.await_args.args[1], notices.INDEX+"list.htm")
 
     def test_rolling_failures(self):
         b = runtime.Backoff()

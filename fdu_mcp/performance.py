@@ -23,6 +23,7 @@ class Activity:
     requests: int = 0
     network_ms: int = 0
     login_ms: int = 0
+    page_cache_hits: int = 0
 
 
 activity = ContextVar("mcp_activity", default=None)

@@ -178,13 +178,14 @@ class CampusMCP(FastMCP):
         if not isinstance(result, tuple) or not tool.outputSchema:
             return result
         _, data = result
-        if protect:
+        from_cache = stats.page_cache_hits and not stats.requests
+        if protect and not from_cache:
             self._backoff.observe(name, data.get("status"))
         if data.get("status") in {"ok", "empty", "partial"}:
             schema = tool.outputSchema
             data = compact(data, schema, schema.get("$defs", {}))
         encoded = to_json(data)
-        mode = data.get("transport") or ("browser" if stats.browser else
+        mode = data.get("transport") or ("shared_cache" if from_cache else "browser" if stats.browser else
                                          "http" if stats.requests or stats.login_ms else "live")
         await self.record(name, start, acquired, data.get("status"), len(encoded), mode, stats)
         return [TextContent(type="text", text=encoded.decode())], data
@@ -242,7 +243,7 @@ class CampusMCP(FastMCP):
             for filename in (performance.JOURNAL, public_cache.DATABASE):
                 with suppress(OSError):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
-        return Health(status="ok", version="0.2.24", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status="ok", version="0.2.25", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)
@@ -315,7 +316,10 @@ class CampusMCP(FastMCP):
         future = asyncio.get_running_loop().create_future()
         self._pending[flight] = future
         try:
-            if self._serving and name in public_cache.TTL:
+            if name == "fudan_jw_notices":
+                # Cache public pages independently of user-entered filters.
+                result = await self._invoke(name, dict(arguments or {}, refresh=refresh), tool)
+            elif self._serving and name in public_cache.TTL:
                 result = await self._cached_read(key, arguments, tool, refresh)
             else:
                 result = await self._invoke(name, arguments, tool)

@@ -205,7 +205,7 @@ async def fudan_jw_notices(
     refresh: StrictBool = False,
 ) -> notices.Result:
     """按标题和起始日期查教务处通知。返回链接和扫描范围。refresh=true 强刷。"""
-    return await notices.query(keyword, since, limit, pages)
+    return await notices.query(keyword, since, limit, pages, refresh)
 
 
 @server.tool(annotations=READ_ONLY)
