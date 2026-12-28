@@ -426,7 +426,7 @@ DDL 查询遇到日历明确提示登录失效或限流时，不再向每门课�
 
 ### 6. 场馆任务与运行状态
 
-- `fudan_venue_grab_schedule` 按场地使用日期、场馆与候选时段登记。北京时间 06:56:30 启动，07:00 放号。进入启动窗口后不再接受该批登记。
+- `fudan_venue_grab_schedule` 按场地使用日期、场馆、候选时段与手机号登记。**它只登记，不会自己执行**：须先按 [定时抢场](deploy/venue.md#定时抢场) 配置系统定时任务，每天北京时间 06:56:30 启动执行端，07:00 放号时提交。没有检测到定时执行时，登记结果会提示。进入启动窗口后不再接受该批登记。
 - `fudan_venue_grab_status` 查看最近十条或指定任务。中断任务不自动重发，读取本人预约时按唯一匹配记录核对。
 - `fudan_venue_grab_cancel` 仅撤销尚未开始的本地任务。学校订单请用 `fudan_venue_cancel`。
 - 0.2.42 仍提供 41 个工具。发布工具清单时，教务、茶楼、eLearning 只描述对应操作可能返回的字段，服务端仍校验完整模型。查 DDL 用 `fudan_academic_overview` 的 assignments 视图，指定作业的要求直接用详情工具。已知 ID 优先传 ID，按名称查询优先复用短期课程目录。学期列表缓存 6 小时、教学周 30 分钟、开课目录 5 分钟、教学大纲 1 小时，按北京时间日期及专用配置隔离，传 `refresh=true` 可刷新。图书馆人数继续缓存 10 秒。以上列表和公开通知在 Linux 进程间共用同一个有界 SQLite 缓存，有效命中直接读取，未命中才按键加锁并复查。强刷失败时本次报告错误，旧记录仅在原有效期内可读；成功后原子替换，空结果或超限结果清除旧值。默认 cached 与详细 shared_entries 统一统计当前配置下有效的共享条目。无定时刷新，不保存成绩、个人课表或作业正文。
@@ -438,7 +438,7 @@ DDL 查询遇到日历明确提示登录失效或限流时，不再向每门课�
 - 校级及教务公开通知的列表跨连接复用 90 秒，可传 `refresh=true` 重新获取。最多 24 个键，单项上限 32 KiB。Linux 同一状态目录的公开通知列表最多同时发起两路查询。私人查询结果不进入该缓存。
 - `fudan_elearning_course_updates` 可选 `course_name` 替代 `course_id`，按名称查询会多读一次课程列表。重名时最多返回 8 个候选。DDL 继续使用现有作业和日程工具。
 - 本地时延库保留最近 2000 条调用统计，不存入参和正文。SQLite 时延库和列表缓存主文件分别限制为 1 MiB 和 1.5 MiB（既有超限文件不强制缩小，临时事务日志另计）。写入失败不阻断主查询。不对抢场任务库做容量裁剪。公用通知缓存 90 秒，图书馆人数缓存 10 秒。取数时间以 fetched_at 为准。
-- 旧任务首次使用时导入 grab/tasks.sqlite3，原 tasks.json 仅作备份。升级后若有新任务，回滚旧程序前须核对两份记录，避免重复提交。
+- 旧任务首次使用时导入 grab/tasks.sqlite3，原 tasks.json 仅作备份，运行 `clear-session` 时删除。升级后若有新任务，回滚旧程序前须核对两份记录，避免重复提交。
 
 </details>
 
@@ -460,7 +460,7 @@ DDL 查询遇到日历明确提示登录失效或限流时，不再向每门课�
 ### 第 2 步：克隆项目并同步依赖
 
 ```sh
-git clone https://github.com/Lucasuiii/fudan-campus-mcp.git
+git clone https://github.com/Ykuang771/fudan-campus-mcp.git
 cd fudan-campus-mcp
 uv sync --locked
 ```
@@ -762,6 +762,19 @@ uv run --no-sync python -m fdu_mcp forget-login
 - [deploy/read-rn-credential](deploy/read-rn-credential)：仅供服务账户只读解密调用。
 - [deploy/rn-credentials.sudoers](deploy/rn-credentials.sudoers)：限制普通服务账户仅可执行固定读取脚本（配置后请用 `visudo -cf` 校验语法）。
 
+> ⚠️ **启用 sudoers 前先收回写权限**：这条规则让 `fdu-mcp` 免密以 root 身份运行读取脚本。只要服务账户能改写这些脚本，或能在安装目录和 `deploy/` 里替换文件，就等于拿到了 root。脚本和这两级目录必须归 root 所有，且服务账户不可写。
+
+```sh
+cd /opt/fudan-course-mcp
+sudo chown root:root . deploy deploy/read-rn-credential deploy/read-rn-forum-credential deploy/rn-credentials-admin.py
+sudo chmod 755 . deploy deploy/read-rn-credential deploy/read-rn-forum-credential deploy/rn-credentials-admin.py
+sudo visudo -cf deploy/rn-credentials.sudoers
+sudo install -o root -g root -m 0440 deploy/rn-credentials.sudoers /etc/sudoers.d/fdu-mcp-credentials
+sudo visudo -c
+```
+
+此后更新代码也要由管理员执行，更新后重新运行上面的 `chown` 和 `chmod`。
+
 - **写入 UIS / 茶楼凭据示例（由管理员执行，通过 stdin 传入单行 JSON，避免进入 shell 历史）：**
 
 ```sh
@@ -855,7 +868,7 @@ fudan_venue_cancel(appointment_id="981155")                → 取消预约
 
 - **独立会话沙箱**：浏览器数据存放在专用状态目录（macOS：`~/Library/Application Support/fudan-course-mcp`；Linux：`~/.local/state/fudan-course-mcp`），权限强制 `0700`，已禁用自动填充、密码管理器与云同步，macOS 通过 `./deploy/login-mac` 自动排除 Time Machine 备份。
 - **最小权限原则**：[deploy/stdio](deploy/stdio) 默认启用 `--read-only`，且支持通过 `--module` 隔离不使用的能力。
-- **一键清除本地会话**：
+- **一键清除本地会话**：清除专用浏览器、各模块的登录会话（含茶楼令牌）和已结束的抢场任务。尚未执行的抢场任务会保留，其中有手机号，不需要时先用 `fudan_venue_grab_cancel` 撤销。已保存的账号密码和动态口令种子不会清除，须按上文「进阶配置」另行移除。
 
   ```sh
   # 需先关闭登录中的专用浏览器

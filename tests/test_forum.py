@@ -424,6 +424,43 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             await forum_vpn.read("/holes/32/floors", {}, data={"content": "x"}, post=True)
         self.assertFalse(runner.await_args.kwargs["retry_on_timeout"])
 
+    async def _reply(self, *answers, remember=None):
+        """Send one reply through the real request code, with scripted gateway answers."""
+        request = live.ForumQuery(source="forum", operation="reply", limit=1, hole_id=32, content="虚构回复")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            forum_vpn.save_token(forum_vpn.token_file(root), {"access": "mock-access", "refresh": "mock-refresh"})
+            with patch.object(campus_gateway, "fetch", AsyncMock(side_effect=answers)) as fetch, \
+                    patch.object(forum_vpn, "remember_vpn", AsyncMock(side_effect=remember)):
+                result = await forum.read_from_browser(None, root, request)
+        self.assertEqual(fetch.await_count, len(answers))
+        return result
+
+    async def test_reply_without_a_clear_answer_is_unknown_and_never_resent(self):
+        def answer(status, body=""):
+            return AsyncMock(status=status, text=AsyncMock(return_value=body))
+
+        for lost in (TimeoutError(), OSError("reset"), forum.browser.BrowserError("timeout"), answer(502),
+                     answer(200, "<html>Bad gateway</html>"), answer(200, "null"), answer(200, '{"message": "ok"}')):
+            with self.subTest(lost=lost):
+                result = await self._reply(lost)
+                self.assertEqual((result.status, result.message), ("request_failed", forum_vpn.REPLY_UNKNOWN))
+
+    async def test_reply_that_was_clearly_refused_is_a_plain_failure(self):
+        refused = await self._reply(AsyncMock(status=403))
+        self.assertEqual(refused.status, "request_failed")
+        self.assertIn("403", refused.message)
+        # 令牌过期时学校先拒绝了回复，此后刷新令牌超时不会让回复发出去
+        expired = await self._reply(AsyncMock(status=401), TimeoutError())
+        self.assertEqual(expired.status, "request_failed")
+        self.assertNotIn("结果未知", expired.message)
+
+    async def test_published_reply_stays_ok_when_cookies_cannot_be_saved(self):
+        body = json.dumps({"id": 888, "hole_id": 32, "content": "虚构回复", "time_created": "t"})
+        published = AsyncMock(status=200, text=AsyncMock(return_value=body))
+        result = await self._reply(published, remember=PermissionError("locked"))
+        self.assertEqual((result.status, result.items[0].floor_id), ("ok", 888))
+
     async def test_forum_my_covers_favorites_subscriptions_holes_and_floors(self):
         hole = {
             "id": 77, "division_id": 1, "time_created": "c", "time_updated": "u",

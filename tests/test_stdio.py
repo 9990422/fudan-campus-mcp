@@ -199,10 +199,11 @@ from fdu_mcp.__main__ import main
                             self.assertIn(result.structuredContent["status"], {"ok", "empty"})
                             continue
                         if tool.name == "fudan_venue_grab_schedule":
-                            result = await session.call_tool(tool.name, {
-                                "day": "2042-09-08", "venue_name": "虚构场馆",
-                                "times": ["19:00-20:00"]})
+                            wanted = {"day": "2042-09-08", "venue_name": "虚构场馆", "times": ["19:00-20:00"]}
+                            self.assertTrue((await session.call_tool(tool.name, wanted)).isError)
+                            result = await session.call_tool(tool.name, {**wanted, "phone": "13800138000"})
                             self.assertEqual(result.structuredContent["status"], "ok")
+                            self.assertIn("没有检测到定时执行器", result.structuredContent["message"])
                             continue
                         if tool.name == "fudan_venue_grab_cancel":
                             result = await session.call_tool(tool.name, {"task_id": "g-000000"})

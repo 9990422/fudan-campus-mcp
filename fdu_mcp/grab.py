@@ -1,7 +1,8 @@
 """体育场馆预约任务：登记 → 06:56 预热 → 07:00 抢场 → 回写结果。
 
-MCP 侧只做登记/查询/撤销，秒级返回；真正抢场由 systemd timer 在 06:56:30 拉起
-``python -m fdu_mcp.grab --due`` 的短进程完成，跑完即退，不常驻。
+MCP 侧只做登记/查询/撤销，秒级返回；真正抢场由系统定时任务在 06:56:30 拉起
+``python -m fdu_mcp.grab --due`` 的短进程完成，跑完即退，不常驻。定时任务要自行配置，
+见 deploy/venue.md「定时抢场」；没配置时登记了也不会执行，登记结果会如实提示。
 
 分工的理由：这台机器只有 936 MiB 内存，常驻一个保温的 Chromium 要多吃 400 MiB；
 而预热真正值钱的只是「07:00 前跑完瑞数质询、确认登录态」，提前三分钟起进程就够。
@@ -28,8 +29,9 @@ import urllib.request
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import browser, venue
 from .parsers import TZ as SHANGHAI
@@ -73,6 +75,7 @@ POST_MIN_GAP = 0.60
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SPAN_RE = re.compile(r"允许预约时间为：(\d{4}-\d{2}-\d{2})\s*至\s*(\d{4}-\d{2}-\d{2})")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$")
+Phone = Annotated[str, Field(pattern=r"^[0-9]{6,20}$", description="联系手机号，学校预约表单必填。")]
 
 LOG = logging.getLogger("fdu_mcp.grab")
 
@@ -246,6 +249,25 @@ def update_task(task_id: str, **changes) -> Task | None:
     return None
 
 
+def clear_history() -> int:
+    """Forget finished tasks and their phone numbers. Returns how many unfinished tasks were kept."""
+    if not root_dir().exists():
+        return 0
+    recover()
+    with _store_lock() as db:
+        db.execute("""DELETE FROM tasks WHERE json_extract(payload,'$.status')
+                      NOT IN ('scheduled','running','preparing')""")
+        db.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM tasks)")
+        kept = db.execute("SELECT count(*) FROM tasks").fetchone()[0]
+        _store().unlink(missing_ok=True)
+    try:
+        with contextlib.closing(sqlite3.connect(root_dir() / "tasks.sqlite3", timeout=3)) as db:
+            db.execute("VACUUM")        # 不整理的话，删掉的手机号还留在文件的空闲页里
+    except sqlite3.Error as exc:
+        raise SourceError("request_failed", "抢场任务已删除，但任务库文件没有整理完，请稍后重试。") from exc
+    return kept
+
+
 # --------------------------------------------------------------------------- 时间
 
 
@@ -295,6 +317,33 @@ def resolve_day(text: str, moment: datetime) -> tuple[date, datetime]:
     return target, fire_moment(target)
 
 
+# --------------------------------------------------------------------------- 执行器
+
+
+def _heartbeat() -> Path:
+    return root_dir() / "last-due-run"
+
+
+def note_executor(moment: datetime) -> None:
+    """Record that something started --due around a release. A run at any other hour is not a timer."""
+    release = datetime(moment.year, moment.month, moment.day, *OPEN_AT, tzinfo=SHANGHAI)
+    if timedelta(seconds=-900) <= moment - release <= timedelta(seconds=120):
+        with contextlib.suppress(OSError):  # 记不下来也不能耽误抢场
+            _heartbeat().write_text(_stamp(moment), encoding="ascii")
+
+
+def executor_warning(moment: datetime) -> str:
+    """This process never submits a scheduled booking, so say when nothing else will either."""
+    try:
+        seen = datetime.fromisoformat(_heartbeat().read_text(encoding="ascii"))
+        if timedelta(0) <= moment - seen <= timedelta(hours=26):
+            return ""
+    except (OSError, ValueError, TypeError):
+        pass
+    return ("注意：最近一天没有检测到定时执行器运行，到点不会自动开抢。"
+            "请先按 deploy/venue.md「定时抢场」配置系统定时任务；刚配置好、还没到过 06:56 的可以忽略。")
+
+
 # --------------------------------------------------------------------------- 登记
 
 
@@ -325,20 +374,21 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
     except SourceError as error:
         return Plan(status="invalid_input", message=str(error))
 
-    if phone and not re.fullmatch(r"[0-9]{6,20}", phone.strip()):
-        return Plan(status="invalid_input", message="手机号码格式无效。")
     if fire <= moment + timedelta(seconds=210):
         return Plan(status="invalid_input", day=target.isoformat(), fire_at=_stamp(fire),
                     message=(f"{target.isoformat()} 已进入或错过定时调度窗口，放号时刻为（{_stamp(fire)}）。"
                              f"07:00 放的是 T+{RELEASE_DAYS_AHEAD} 的号；"
                              f"请指定之后的放号批次。"))
+    phone = (phone or "").strip()
+    if not re.fullmatch(r"[0-9]{6,20}", phone):
+        return Plan(status="invalid_input", message="请提供有效的联系手机号，学校预约表单必填。")
 
     task = Task(
         id="g-" + secrets.token_hex(3),
         day=target.isoformat(),
         venue_name=str(venue_name).strip(),
         times=slots,
-        phone=(phone or "").strip(),
+        phone=phone,
         fire_at=_stamp(fire),
         prewarm_at=_stamp(fire - timedelta(seconds=210)),
         created_at=_stamp(moment),
@@ -350,8 +400,9 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
             if item.day != task.day or item.status not in {"scheduled","running","preparing","booked","unknown","interrupted"}:
                 continue
             if item.venue_name.split() == task.venue_name.split() and item.times == slots:
+                warning = executor_warning(moment) if item.status == "scheduled" else ""
                 return Plan(status="ok", task_id=item.id, day=item.day, fire_at=item.fire_at,
-                            message=f"已有相同任务（{item.status}），未重复登记。")
+                            message=f"已有相同任务（{item.status}），未重复登记。{warning}")
             if any(a[:5] < b[6:] and b[:5] < a[6:] for a in item.times for b in slots):
                 return Plan(status="invalid_input", task_id=item.id, message="与已有任务时段冲突，请先核对。")
         tasks.append(task)
@@ -360,7 +411,7 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
     return Plan(status="ok", task_id=task.id, day=task.day, fire_at=task.fire_at,
                 prewarm_at=task.prewarm_at,
                 message=f"已排 {task.fire_at} 开抢 {task.day} {task.venue_name} "
-                        f"{'、'.join(task.times)}。")
+                        f"{'、'.join(task.times)}。{executor_warning(moment)}")
 
 
 @contextlib.contextmanager
@@ -407,10 +458,21 @@ def overview(task_id: str | None = None, keep: int = 10) -> Overview:
     if task_id:
         found = [item for item in tasks if item.id == task_id]
         return Overview(status="ok" if found else "empty", tasks=found,
-                        message="任务状态。" if found else f"没有任务 {task_id}。")
+                        message="任务状态。" + missed_note(found) if found else f"没有任务 {task_id}。")
     recent = sorted(tasks, key=lambda item: item.created_at, reverse=True)[:max(1, keep)]
     return Overview(status="ok" if recent else "empty", tasks=recent,
-                    message="最近的预约任务。" if recent else "还没有登记过预约任务。")
+                    message="最近的预约任务。" + missed_note(recent) if recent else "还没有登记过预约任务。")
+
+
+def missed_note(tasks: list[Task]) -> str:
+    """Reading never rewrites a task, so an unclaimed one still says scheduled after its release."""
+    latest = now() - timedelta(seconds=120)
+    missed = [task.id for task in tasks if task.status == "scheduled" and task.fire_at
+              and datetime.fromisoformat(task.fire_at) < latest]
+    if not missed:
+        return ""
+    return (f"{'、'.join(missed)} 已过放号时刻仍未执行，没有提交预约。"
+            "请按 deploy/venue.md「定时抢场」检查系统定时任务。")
 
 
 def cancel(task_id: str) -> Plan:
@@ -867,6 +929,11 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
 async def execute(tasks: list[Task], dry: bool = False) -> None:
     # Both --due and --task are only suggestions until the store grants a claim.
     claimed = await asyncio.to_thread(claim_tasks, {task.id for task in tasks})
+    for task in claimed:
+        if not task.phone:              # 旧版本登记时可以不填手机号
+            update_task(task.id, status="failed",
+                        reason="任务没有手机号，学校预约表单必填；未提交预约，请重新登记。")
+    claimed = [task for task in claimed if task.phone]
     if not claimed:
         return
     claimed.sort(key=lambda task: task.fire_at)
@@ -880,6 +947,13 @@ async def execute(tasks: list[Task], dry: bool = False) -> None:
         for task in claimed:
             update_task(task.id, status="failed", reason=f"浏览器不可用：{error}")
         raise
+    except Exception as error:
+        # _dispatch keeps per-task errors to itself, so this one came before any submission.
+        LOG.exception("抢场进程启动失败")
+        detail = f"{type(error).__name__}: {error}".splitlines()[0][:160]
+        for task in claimed:
+            update_task(task.id, status="failed", reason=f"抢场进程启动失败，未提交预约。{detail}")
+        raise SourceError("request_failed", detail) from error
     finally:
         _batch_limit.reset(token)
 
@@ -991,9 +1065,9 @@ def register(server, *, read_only: bool = False) -> None:
     if not read_only:
         @server.tool(annotations=write_hint)
         async def fudan_venue_grab_schedule(day: str, venue_name: str, times: list[str],
-                                            phone: str | None = None) -> Plan:
-            """登记一个「早上 7 点自动抢场地」的任务并立刻返回，不会等到开抢。当用户明确给出场地和时段时直接登记。day 是场地使用日期：传 auto 表示抢最近一批（想在明天早上抢就传 auto）；也可传 YYYY-MM-DD。times 是候选时段，按顺序尝试，形如 ["19:00-20:00","18:00-19:00"]。"""
-            return await asyncio.to_thread(schedule, day, venue_name, times, phone or "")
+                                            phone: Phone) -> Plan:
+            """登记一个早上 7 点抢场地的任务并立刻返回，不会等到开抢。到点由运行环境里另行配置的系统定时任务执行；返回的 message 若提示没有检测到定时执行器，须转告用户。当用户明确给出场地、时段和手机号时直接登记。day 是场地使用日期：传 auto 表示抢最近一批（想在明天早上抢就传 auto）；也可传 YYYY-MM-DD。times 是候选时段，按顺序尝试，形如 ["19:00-20:00","18:00-19:00"]。"""
+            return await asyncio.to_thread(schedule, day, venue_name, times, phone)
 
     @server.tool(annotations=read_hint)
     async def fudan_venue_grab_status(task_id: str | None = None) -> Overview:
@@ -1033,6 +1107,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     recover()
+    if args.due and not args.dry:
+        note_executor(now())
     tasks = ([task for task in load_tasks() if task.id == args.task]
              if args.task else due_tasks())
     if not tasks:

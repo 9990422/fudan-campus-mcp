@@ -147,6 +147,7 @@ def clear_browser(root: Path) -> None:
     (root / "elearning-login.pending").unlink(missing_ok=True)
     (root / "gateway-session.json").unlink(missing_ok=True)
     (root / "webvpn-manual-login-required").unlink(missing_ok=True)
+    (root / "forum" / "webvpn-token.json").unlink(missing_ok=True)
     (root / "forum" / "gateway-session.json").unlink(missing_ok=True)
     (root / "forum" / "gateway-last-success.json").unlink(missing_ok=True)
     (root / "forum" / "tags-cache.json").unlink(missing_ok=True)

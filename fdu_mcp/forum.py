@@ -518,6 +518,8 @@ async def answer(request: live.ForumQuery, load) -> ForumResult:
     except (browser.BrowserError, OSError, TimeoutError, subprocess.TimeoutExpired):
         return ForumResult(status="request_failed", message="树洞客户端启动失败或查询超时。")
     except (AttributeError, KeyError, TypeError, ValueError):
+        if request.operation == "reply":
+            return ForumResult(status="request_failed", message=forum_vpn.REPLY_UNKNOWN)
         return ForumResult(status="structure_changed", message="树洞响应字段无法识别。")
 
 
@@ -642,7 +644,7 @@ async def query(request: live.ForumQuery, args: list[str]) -> ForumResult:
         active = await live.relay(browser.state_dir(), request, ForumResult, require_reply=request.operation == "reply")
     except (OSError, TimeoutError, ValueError):
         if request.operation == "reply":
-            return ForumResult(status="request_failed", message="回复结果未知，请检查原帖，不要自动重发。")
+            return ForumResult(status="request_failed", message=forum_vpn.REPLY_UNKNOWN)
         return ForumResult(status="request_failed", message="无法从登录浏览器读取树洞。")
     if active is not None:
         return active

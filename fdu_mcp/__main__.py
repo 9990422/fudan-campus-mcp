@@ -770,7 +770,7 @@ def main():
     login_entry.add_argument("--canteen", action="store_true", help="在浏览器打开复旦食堂情况")
     login_entry.add_argument("--ecard", action="store_true", help="在浏览器打开校园一卡通消费查询")
     login_entry.add_argument("--venue", action="store_true", help="在浏览器打开体育场馆预约系统")
-    clear = commands.add_parser("clear-session", help="清除本运行环境的专用浏览器和入口登记")
+    clear = commands.add_parser("clear-session", help="清除本运行环境的专用浏览器、登录会话和历史抢场任务")
     clear.add_argument("--yes", action="store_true", required=True)
     check = commands.add_parser("venue-check", help="校验体育场馆会话与接口")
     check.add_argument("--day", required=True, help="校验用的日期，YYYY-MM-DD")
@@ -801,7 +801,10 @@ def main():
         elif args.command == "clear-session":
             with b.profile_lock() as root:
                 b.clear_browser(root)
-            print("已清除专用浏览器会话。")
+                print("已清除专用浏览器和各模块的登录会话。")
+                kept = grab.clear_history()
+            print(f"已清除历史抢场任务。还有 {kept} 个未执行的任务保留（含手机号），不需要时请先撤销再清除。"
+                  if kept else "已清除抢场任务记录。")
         elif args.command in {"store-login", "forget-login", "store-otp", "forget-otp"}:
             if sys.platform != "win32":
                 os.umask(0o077)

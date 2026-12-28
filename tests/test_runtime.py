@@ -1,5 +1,7 @@
 import asyncio
-from datetime import datetime
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
+import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +12,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
-from fdu_mcp import __main__ as entry, browser, elearning, live, academic, overview, parsers, runtime, services
+from fdu_mcp import (__main__ as entry, browser, elearning, forum_vpn, grab, live, academic, overview, parsers,
+                     runtime, services)
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -53,6 +56,28 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(runtime, "monotonic", return_value=monotonic()+30):
                 await self.server.call_tool(name, {})
             self.assertEqual(fetch.await_count, 4)
+
+    def test_clear_session_drops_forum_login_and_reports_kept_tasks(self):
+        (self.root / "chromium").chmod(0o700)
+        token = forum_vpn.token_file(self.root)
+        forum_vpn.save_token(token, {"access": "mock-access", "refresh": "mock-refresh"})
+        later = grab._stamp(grab.now() + timedelta(days=1))
+        grab.save_tasks([grab.Task(id=status, day="2042-09-08", venue_name="mock", times=[], phone="13800138000",
+                                   status=status, fire_at=later) for status in ("scheduled", "failed")])
+
+        def clear():
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["fdu_mcp", "clear-session", "--yes"]), redirect_stdout(output):
+                entry.main()
+            return output.getvalue()
+
+        self.assertIn("还有 1 个未执行的任务保留", clear())
+        self.assertFalse(token.exists())
+        self.assertFalse((self.root / "chromium").exists())
+        self.assertEqual([task.id for task in grab.load_tasks()], ["scheduled"])
+        self.assertEqual(grab.cancel("scheduled").status, "ok")
+        self.assertIn("已清除抢场任务记录", clear())
+        self.assertEqual(grab.load_tasks(), [])
 
     @unittest.skipUnless(sys.platform == "linux", "Linux profile")
     def test_reuse_filtered_session_and_clear(self):

@@ -70,6 +70,76 @@ uv run --no-sync python -m fdu_mcp venue-check --day 2026-12-08
 
 `fudan_venue_cancel` 会核对学校状态。取消前会先读一次预约记录，只把 `can_cancel` 为真的 `detail_id` 发给服务端；没有可取消时段时返回 `unavailable` 且不发请求。
 
+## 定时抢场
+
+`fudan_venue_grab_schedule` 只把任务写进本地任务库，MCP 服务自己不会在 07:00 提交。真正执行的是下面这条命令，要由系统定时任务每天北京时间 06:56:30 启动：
+
+```sh
+.venv/bin/python -m fdu_mcp.grab --due
+```
+
+它等到 07:00 才提交，跑完就退出，没有到点的任务时直接退出。06:45 至 07:02 之间启动都有效。配置前先完成上面的 `login --venue`，并让定时任务使用登录时的那个系统账户。到点时电脑要开机、没有休眠且能联网。
+
+最近一天没有检测到定时执行时，登记结果会提示「到点不会自动开抢」。放号时刻已过而任务仍是 `scheduled`，同样说明定时任务没有运行。
+
+### Linux（systemd）
+
+[fudan-grab.service](fudan-grab.service) 和 [fudan-grab.timer](fudan-grab.timer) 假定项目安装在 `/opt/fudan-course-mcp`，运行账户为 `fdu-mcp`，不同时请先修改。定时器里写明了北京时间，服务器用哪个时区都可以。
+
+```sh
+sudo install -o root -g root -m 0644 deploy/fudan-grab.service deploy/fudan-grab.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now fudan-grab.timer
+systemctl list-timers fudan-grab.timer
+```
+
+用 `journalctl -u fudan-grab.service` 看运行记录，用 `sudo systemctl disable --now fudan-grab.timer` 停用。
+
+### Windows（任务计划程序）
+
+在项目根目录打开 PowerShell。时间按电脑所在时区计算，不是北京时间时要换算。
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "$PWD\.venv\Scripts\python.exe" -Argument "-m fdu_mcp.grab --due" -WorkingDirectory "$PWD"
+$trigger = New-ScheduledTaskTrigger -Daily -At "06:56:30"
+$settings = New-ScheduledTaskSettingsSet -WakeToRun -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+Register-ScheduledTask -TaskName "fudan-grab" -Action $action -Trigger $trigger -Settings $settings
+```
+
+任务只在你已登录 Windows 时运行，锁屏不影响。运行时会出现一个命令行窗口，抢完自动关闭。用 `Unregister-ScheduledTask -TaskName "fudan-grab"` 停用。
+
+### macOS（launchd）
+
+在项目根目录执行。时间同样按电脑所在时区计算，launchd 只能精确到分钟。
+
+```sh
+mkdir -p ~/Library/LaunchAgents
+cat > ~/Library/LaunchAgents/fudan-campus-mcp.grab.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>fudan-campus-mcp.grab</string>
+  <key>WorkingDirectory</key><string>$PWD</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$PWD/.venv/bin/python</string>
+    <string>-m</string>
+    <string>fdu_mcp.grab</string>
+    <string>--due</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>56</integer></dict>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/fudan-grab.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/fudan-grab.log</string>
+</dict>
+</plist>
+EOF
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fudan-campus-mcp.grab.plist
+```
+
+用 `launchctl bootout gui/$(id -u)/fudan-campus-mcp.grab` 停用。
+
 ## 取消接口
 
 ```
