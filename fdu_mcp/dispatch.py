@@ -162,9 +162,13 @@ class CampusMCP(FastMCP):
                 await self.record(name, start, monotonic(), "queue_timeout", mode="queue")
                 raise ToolError("前一项查询尚未结束，本次未执行。请稍后再试。") from None
             acquired = monotonic()
-            if protect and self._backoff.blocked(name):
+            blocked = protect and self._backoff.blocked(name)
+            cache_only = blocked and public_cache.indexed(name, arguments) and not (arguments or {}).get("refresh")
+            if blocked and not cache_only:
                 await self.record(name, start, acquired, "cooldown", mode="queue")
-                raise ToolError("该查询连续三次连接失败，已暂缓请求，请 20 秒后再试。")
+                raise ToolError(runtime.COOLDOWN_MESSAGE)
+            if cache_only:
+                stack.callback(runtime.index_cache_only.reset, runtime.index_cache_only.set(True))
             stack.callback(runtime.managed.reset, runtime.managed.set(managed))
             stack.callback(runtime.elearning_fast.reset, runtime.elearning_fast.set(profile_lane if fast else None))
             token = performance.activity.set(stats)
@@ -178,8 +182,11 @@ class CampusMCP(FastMCP):
         if not isinstance(result, tuple) or not tool.outputSchema:
             return result
         _, data = result
+        if cache_only and data.get("status") == "request_failed":
+            await self.record(name, start, acquired, "cooldown", mode="queue")
+            raise ToolError(runtime.COOLDOWN_MESSAGE)
         from_cache = stats.page_cache_hits and not stats.requests
-        if protect and not from_cache:
+        if protect and not cache_only and not from_cache:
             self._backoff.observe(name, data.get("status"))
         if data.get("status") in {"ok", "empty", "partial"}:
             schema = tool.outputSchema
@@ -250,7 +257,7 @@ class CampusMCP(FastMCP):
                     detail[filename] = (browser.state_dir() / filename).stat().st_size
         if health_status == "partial":
             detail = {**(detail or {}), "task_counts": "任务库暂时无法读取，任务数量未知。"}
-        return Health(status=health_status, version="0.2.38", diagnostics=detail, rss_kib=rss, task_counts=counts,
+        return Health(status=health_status, version="0.2.39", diagnostics=detail, rss_kib=rss, task_counts=counts,
                       browser_active=bool(browser._idle_pool and browser._idle_pool.context),
                       pending=max(0,len(self._pending)-1), cached=cached,
                       recent={k:v for k,v in history.items() if k in self._catalog}, probe=info)
@@ -323,8 +330,7 @@ class CampusMCP(FastMCP):
         future = asyncio.get_running_loop().create_future()
         self._pending[flight] = future
         try:
-            if name == "fudan_jw_notices" or (
-                    name == "fudan_school_notices" and (arguments or {}).get("source") is not None):
+            if public_cache.indexed(name, arguments):
                 # Cache public pages independently of user-entered filters.
                 result = await self._invoke(name, dict(arguments or {}, refresh=refresh), tool)
             elif self._serving and name in public_cache.TTL:

@@ -20,6 +20,11 @@ MAX_KEYS = 24
 MAX_DATABASE_BYTES = 1536 * 1024
 
 
+def indexed(name, arguments):
+    return name == "fudan_jw_notices" or (
+        name == "fudan_school_notices" and (arguments or {}).get("source") is not None)
+
+
 def academic_scope(root):
     """Only share catalog entries for the same profile, route and Shanghai date."""
     try:
@@ -104,6 +109,9 @@ async def read_index(name, identity, refresh, model, load):
     page = await lookup()
     if page is not None:
         return page
+    if runtime.index_cache_only.get():
+        # Apply to every page, before acquiring a lease or opening a client.
+        raise parsers.SourceError("request_failed", runtime.COOLDOWN_MESSAGE)
     async with AsyncExitStack() as leases:
         async with runtime.wait_budget():
             await leases.enter_async_context(key_slot(root, key))

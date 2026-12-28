@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from mcp.server.fastmcp.exceptions import ToolError
 
 from fdu_mcp import __main__ as entry, runtime, browser, elearning, notices, parsers, performance, public_cache
 
@@ -135,6 +136,47 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
             await self.server.call_tool(self.name,{})
             fetch.assert_awaited_once()
             self.assertEqual(fetch.await_args.args[1], notices.INDEX+"list.htm")
+
+    async def test_cooldown_accepts_only_complete_fresh_public_pages(self):
+        head = self.page.model_copy(update={"next_url": notices.INDEX+"list2.htm"})
+        with patch.object(public_cache, "time", return_value=100) as clock, \
+                patch.object(notices, "_fetch_page", side_effect=[
+                    head, *[httpx.ReadTimeout("fixture") for _ in range(3)], self.page]) as fetch:
+            await self.server.call_tool(self.name, {"pages": 1})
+            for _ in range(3):
+                _, result = await self.server.call_tool(self.name, {"pages": 1, "refresh": True})
+                self.assertEqual(result["status"], "request_failed")
+            with patch.object(notices.http_session, "direct_client", side_effect=AssertionError):
+                clock.return_value = 189
+                _, hit = await self.server.call_tool(self.name, {"pages": 1, "limit": 1})
+                self.assertEqual(hit["status"], "ok")
+                for args in ({"pages": 2}, {"refresh": True}):
+                    with self.assertRaisesRegex(ToolError, "20 秒"):
+                        await self.server.call_tool(self.name, args)
+                clock.return_value = 191
+                with self.assertRaisesRegex(ToolError, "20 秒"):
+                    await self.server.call_tool(self.name, {"pages": 1})
+            self.assertEqual(fetch.await_count, 4)
+            self.assertFalse(runtime.index_cache_only.get())
+            self.server._backoff.until[self.name] = 0
+            await self.server.call_tool(self.name, {"pages": 1})
+            self.assertEqual(fetch.await_count, 5)
+
+    async def test_department_cooldown_respects_source_and_alias(self):
+        from fdu_mcp import school_notices as sn
+        name = "fudan_school_notices"
+        index = sn.Index(fetched_at=self.page.fetched_at, items=[
+            sn.NoticeItem(title="公开通知", url="https://gs.fudan.edu.cn/a.htm")])
+        with patch.object(sn, "_load_index", return_value=index) as fetch:
+            await self.server.call_tool(name, {"source": "gs"})
+            for _ in range(3):
+                self.server._backoff.observe(name, "request_failed")
+            _, hit = await self.server.call_tool(name, {"source": "研院"})
+            self.assertEqual(hit["status"], "ok")
+            with self.assertRaisesRegex(ToolError, "20 秒"):
+                await self.server.call_tool(name, {"source": "fit"})
+            self.assertTrue(self.server._backoff.blocked(name))
+            self.assertEqual(fetch.await_count, 1)
 
     async def test_department_aliases_share_index_but_sources_do_not(self):
         from fdu_mcp import school_notices as sn
