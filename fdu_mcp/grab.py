@@ -78,7 +78,7 @@ POST_MIN_GAP = 0.60
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SPAN_RE = re.compile(r"允许预约时间为：(\d{4}-\d{2}-\d{2})\s*至\s*(\d{4}-\d{2}-\d{2})")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$")
-Phone = Annotated[str, Field(pattern=r"^[0-9]{6,20}$", description="联系手机号，学校预约表单必填。")]
+Phone = Annotated[str, Field(pattern=r"^[0-9]{6,20}$", description="可省略，自动复用已保存的抢场手机号。首次无默认号码或明确换号时才传。")]
 
 LOG = logging.getLogger("fdu_mcp.grab")
 
@@ -267,6 +267,7 @@ def clear_history() -> tuple[int, int]:
             task.phone = task.booking = ""
             task.reason = "待核对学校预约记录，未重新提交。"
         save_tasks(pending)
+        _remember_phone(db, "")  # Do not infer a cleared default from retained active tasks.
         _store().unlink(missing_ok=True)
     try:
         with contextlib.closing(sqlite3.connect(root_dir() / "tasks.sqlite3", timeout=3)) as db:
@@ -374,7 +375,22 @@ def normalise_times(times: list[str] | None) -> list[str]:
     return cleaned
 
 
-def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Plan:
+def _remember_phone(db, phone):
+    db.execute("""CREATE TABLE IF NOT EXISTS grab_contact(
+        id INTEGER PRIMARY KEY CHECK(id=1), phone TEXT NOT NULL)""")
+    db.execute("INSERT OR REPLACE INTO grab_contact VALUES(1,?)", (phone,))
+
+
+def _default_phone(db, tasks):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grab_contact'").fetchone():
+        row = db.execute("SELECT phone FROM grab_contact WHERE id=1").fetchone()
+        return row[0] if row and re.fullmatch(r"[0-9]{6,20}", row[0]) else ""
+    # Pre-upgrade stores have no preference. Never guess between multiple numbers.
+    numbers = {t.phone for t in tasks if re.fullmatch(r"[0-9]{6,20}", t.phone)}
+    return numbers.pop() if len(numbers) == 1 else ""
+
+
+def schedule(day: str, venue_name: str, times: list[str], phone: str | None = None) -> Plan:
     moment = now()
     if not (venue_name or "").strip():
         return Plan(status="invalid_input", message="请给场馆名，如「江湾 羽毛球」。")
@@ -389,8 +405,7 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
                     message=(f"{target.isoformat()} 已进入或错过定时调度窗口，放号时刻为（{_stamp(fire)}）。"
                              f"07:00 放的是 T+{RELEASE_DAYS_AHEAD} 的号；"
                              f"请指定之后的放号批次。"))
-    phone = (phone or "").strip()
-    if not re.fullmatch(r"[0-9]{6,20}", phone):
+    if phone is not None and not re.fullmatch(r"[0-9]{6,20}", phone):
         return Plan(status="invalid_input", message="请提供有效的联系手机号，学校预约表单必填。")
 
     task = Task(
@@ -398,7 +413,7 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
         day=target.isoformat(),
         venue_name=str(venue_name).strip(),
         times=slots,
-        phone=phone,
+        phone=phone or "",
         fire_at=_stamp(fire),
         prewarm_at=_stamp(fire - timedelta(seconds=PREWARM_SECONDS)),
         created_at=_stamp(moment),
@@ -415,18 +430,23 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
                         message="本批登记已截止或执行器已完成扫描，未新增任务。请先查任务状态。")
         warning = executor_warning(moment, scan)
         tasks = load_tasks()
+        contact = phone or _default_phone(db, tasks)
+        missing = "没有唯一可复用的手机号。请提供一次联系手机号，之后可省略。"
         for item in tasks:
             if item.day != task.day or item.status not in {"scheduled","running","preparing","booked","unknown","interrupted"}:
                 continue
             if item.venue_name.split() == task.venue_name.split() and item.times == slots:
                 if item.status == "scheduled":
                     if not item.phone.strip():
-                        item.phone = phone
+                        if not contact:
+                            return Plan(status="invalid_input", task_id=item.id, message=missing)
+                        item.phone = contact
                         item.updated_at = _stamp(moment)
                         save_tasks(tasks)
+                        _remember_phone(db, contact)
                         return Plan(status="ok", task_id=item.id, day=item.day, fire_at=item.fire_at,
                                     prewarm_at=item.prewarm_at, message=f"已为原任务补填手机号，未重复登记。{warning}")
-                    if item.phone != phone:
+                    if phone is not None and item.phone != phone:
                         return Plan(status="invalid_input", task_id=item.id, day=item.day, fire_at=item.fire_at,
                                     message="已有任务的手机号不同，未覆盖。如需更换，请先撤销原任务再登记。")
                 else:
@@ -435,8 +455,12 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
                             message=f"已有相同任务（{item.status}），未重复登记。{warning}")
             if any(a[:5] < b[6:] and b[:5] < a[6:] for a in item.times for b in slots):
                 return Plan(status="invalid_input", task_id=item.id, message="与已有任务时段冲突，请先核对。")
+        if not contact:
+            return Plan(status="invalid_input", message=missing)
+        task.phone = contact
         tasks.append(task)
         save_tasks(tasks)
+        _remember_phone(db, contact)
 
     return Plan(status="ok", task_id=task.id, day=task.day, fire_at=task.fire_at,
                 prewarm_at=task.prewarm_at,
@@ -1110,8 +1134,8 @@ def register(server, *, read_only: bool = False) -> None:
     if not read_only:
         @server.tool(annotations=write_hint)
         async def fudan_venue_grab_schedule(day: str, venue_name: str, times: list[str],
-                                            phone: Phone) -> Plan:
-            """登记一个早上 7 点抢场地的任务并立刻返回，不会等到开抢。到点由运行环境里另行配置的系统定时任务执行；返回的 message 若提示没有检测到定时执行器，须转告用户。当用户明确给出场地、时段和手机号时直接登记。day 是场地使用日期：传 auto 表示抢最近一批（想在明天早上抢就传 auto）；也可传 YYYY-MM-DD。times 是候选时段，按顺序尝试，形如 ["19:00-20:00","18:00-19:00"]。"""
+                                            phone: Phone | None = None) -> Plan:
+            """登记早上 7 点自动抢场任务。明确场地和时段后直接登记，默认省略 phone 复用已存号码，不要重复询问。仅无默认号码或用户明确换号时传入，成功新登记后记住。day 为场地使用日期 YYYY-MM-DD，auto 表示最近一批。times 按顺序尝试，如 ["19:00-20:00"]。若提示未检测到定时执行器，须转告用户。"""
             return await asyncio.to_thread(schedule, day, venue_name, times, phone)
 
     @server.tool(annotations=read_hint)

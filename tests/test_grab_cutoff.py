@@ -44,6 +44,26 @@ class GrabCutoff(unittest.TestCase):
         self.assertEqual([(t.id, t.phone) for t in grab.load_tasks()], [(task.id, "00000000000")])
         self.assertEqual(grab.claim_tasks({task.id})[0].phone, "00000000000")
 
+    def test_legacy_unique_reuse_rotation_and_immutable_existing_tasks(self):
+        self.seed("cancelled", "00000000000")
+        a = self.register(None, "2042-09-04")
+        self.assertEqual(a.status, "ok")
+        self.assertEqual(self.register("00000000001", "2042-09-05").status, "ok")
+        self.assertEqual(self.register(None, "2042-09-04").task_id, a.task_id)
+        self.assertEqual(self.register("00000000002", "2042-09-04").status, "invalid_input")
+        self.assertEqual(self.register(None, "2042-09-06").status, "ok")
+        self.assertEqual([t.phone for t in grab.load_tasks()],
+                         ["00000000000", "00000000000", "00000000001", "00000000001"])
+
+    def test_no_guess_or_reuse_after_clear(self):
+        old = self.seed("cancelled", "00000000000")
+        grab.save_tasks([old.model_copy(update={"id":"other", "phone":"00000000001"})])
+        self.assertEqual(self.register(None).status, "invalid_input")
+        self.assertEqual(self.register().status, "ok")
+        grab.clear_history()
+        self.assertEqual(self.register(None, "2042-09-04").status, "invalid_input")
+        self.assertEqual(grab.load_tasks()[0].phone, "00000000000")
+
     def test_cannot_mutate_claimed_task(self):
         self.seed("running")
         self.register()
