@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 import httpx
 from pydantic import BaseModel
 
-from . import browser, credentials, http_session, live
+from . import browser, credentials, http_session, live, performance
 from .parsers import SourceError, Status, TZ
 
 ORIGIN = "https://libsrs.fudan.edu.cn"
@@ -233,12 +233,13 @@ def save_token(root: Path, token: str):
 
 async def read_api(client, token: str, path: str, payload):
     authorization = "bearer" + token
-    response = await client.post(
-        ORIGIN + path,
-        json={**payload, "authorization": authorization},
-        headers={"authorization": authorization, "lang": "zh", "Origin": ORIGIN,
-                 "Referer": H5, "X-Requested-With": "XMLHttpRequest", "Cache-Control": "no-cache"},
-    )
+    with performance.measure():
+        response = await client.post(
+            ORIGIN + path,
+            json={**payload, "authorization": authorization},
+            headers={"authorization": authorization, "lang": "zh", "Origin": ORIGIN,
+                     "Referer": H5, "X-Requested-With": "XMLHttpRequest", "Cache-Control": "no-cache"},
+        )
     if response.status_code == 401:
         raise login_required()
     if not response.is_success:
@@ -390,6 +391,8 @@ async def lookup(client, token, request, *, page=None, root=None) -> Result:
     area = cached[1].get(request.area_id) if cached and cached[0] > monotonic() else None
     # A catalog lookup has no area_id. Reuse the same dated, token-bound index.
     all_areas = list(cached[1].values()) if cached and cached[0] > monotonic() and request.area_id is None else []
+    if all_areas and (stats := performance.activity.get()) is not None:
+        stats.page_cache_hits += 1
     if area is None and not all_areas:
         all_areas = await list_areas(client, token, request.day)
         indexed = {item.id: item for item in all_areas}
