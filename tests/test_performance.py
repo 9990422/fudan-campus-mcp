@@ -372,6 +372,29 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(Path, "read_text", return_value="0::/"):
             self.assertEqual(performance.service_memory(), {"service_memory_kib": None})
 
+    def test_business_results_do_not_hide_failures_or_claim_success(self):
+        stamp = datetime.now(parsers.TZ).isoformat()
+        def add(status):
+            performance.record(self.root, ("library", stamp, status, 20, 0, 1, "http", 0, 1, 5, 0))
+        for status in ("unavailable", "rejected", "unsupported"):
+            add(status)
+        for days in (None, 1):
+            row = performance.history(self.root, days)["library"]
+            self.assertEqual(row["errors"], 0)
+            self.assertEqual(row["status"], "unsupported")
+            self.assertIsNone(row["last_ok"])
+        self.assertIsNone(performance.history(self.root, 1)["library"]["last_error"])
+        for status in ("request_failed", "login_required", "structure_changed", "booking_unknown",
+                       "unavailable"):
+            add(status)
+        brief = performance.history(self.root)["library"]
+        detail = performance.history(self.root, 1)["library"]
+        self.assertEqual(brief["errors"], 4)
+        self.assertEqual(detail["errors"], 4)
+        self.assertEqual(detail["last_error"]["status"], "booking_unknown")
+        self.assertNotIn("business_results", brief)
+        self.assertEqual(detail["business_results"], {"unavailable": 2, "rejected": 1, "unsupported": 1})
+
     def test_summary_matches_detailed_history(self):
         at = datetime.now(parsers.TZ).isoformat()
         for i, (status, mode) in enumerate([("ok","http"), ("empty","http"), ("ok","joined"),

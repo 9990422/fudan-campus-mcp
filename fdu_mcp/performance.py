@@ -14,6 +14,8 @@ from . import parsers
 JOURNAL = "performance-v2.sqlite3"
 MAX_EVENTS = 2000
 MAX_JOURNAL_BYTES = 1024 * 1024
+BUSINESS_RESULTS = ("unavailable", "rejected", "unsupported")
+NON_ERRORS = ("ok", "empty", "partial", "invalid_input", *BUSINESS_RESULTS)
 
 
 @dataclass
@@ -88,15 +90,16 @@ def cutoff(days):
 
 def _summary(db, since):
     # Keep bursts of full event history out of the default health response.
-    rows = db.execute("""WITH totals AS (
+    marks = ",".join("?" for _ in NON_ERRORS)
+    rows = db.execute(f"""WITH totals AS (
         SELECT tool, max(id) last_id, count(*) n, avg(ms) mean,
-            sum(CASE WHEN status IN ('ok','empty','partial','invalid_input') THEN 0 ELSE 1 END) errors,
+            sum(CASE WHEN status IN ({marks}) THEN 0 ELSE 1 END) errors,
             max(CASE WHEN status IN ('ok','empty') AND mode NOT IN ('cache','shared_cache','joined')
                 THEN id END) good_id
         FROM calls WHERE at>=? GROUP BY tool)
         SELECT t.tool, t.at, t.status, t.ms, t.queue, t.bytes, t.mode, a.n, a.mean, a.errors, g.at
         FROM totals a JOIN calls t ON t.id=a.last_id LEFT JOIN calls g ON g.id=a.good_id
-        ORDER BY t.id DESC""", (since,))
+        ORDER BY t.id DESC""", (*NON_ERRORS, since))
     return {name: dict(at=at, status=status, ms=ms, queue_ms=queue, bytes=size, mode=mode,
                        calls=n, mean_ms=round(mean), errors=errors, last_ok=good)
             for name, at, status, ms, queue, size, mode, n, mean, errors, good in rows}
@@ -149,7 +152,7 @@ def history(root, days=None):
         success = ("ok", "empty")
         info = dict(zip(("at","status","ms","queue_ms","bytes","mode"), last[1:7]))
         info.update(calls=len(events), mean_ms=round(sum(r[3] for r in events)/len(events)),
-                    errors=sum(r[2] not in (*success, "partial", "invalid_input") for r in events),
+                    errors=sum(r[2] not in NON_ERRORS for r in events),
                     last_ok=next((r[1] for r in events if r[2] in success and r[6] not in
                                   ("cache","shared_cache","joined")), None))
         if days:
@@ -175,7 +178,10 @@ def history(root, days=None):
                         tracked_network_ms=sum(r[9] for r in events),
                         tracked_login_ms=sum(r[10] for r in events),
                         last_error=next(({"status":r[2],"at":r[1]} for r in events
-                                         if r[2] not in (*success,"partial","invalid_input")),None))
+                                         if r[2] not in NON_ERRORS),None))
+            business = Counter(r[2] for r in events if r[2] in BUSINESS_RESULTS)
+            if business:
+                info["business_results"] = dict(business)
             if timings:
                 info.update(p50_ms=timings[ceil(len(timings)*.5)-1],
                             p95_ms=timings[ceil(len(timings)*.95)-1], max_ms=timings[-1])
