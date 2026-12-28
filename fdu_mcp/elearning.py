@@ -15,6 +15,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, PrivateAttr
+from .schema import SharedResult
 
 from . import browser, course_index, credentials, http_session, live
 from .forum_vpn import save_private_json
@@ -76,7 +77,7 @@ class FilePage(BaseModel):
     truncated: bool = False
 
 
-class Result(BaseModel):
+class Result(SharedResult):
     _assignment_refs: tuple | None = PrivateAttr(default=None)
     status: Status | Literal["partial"]
     message: str

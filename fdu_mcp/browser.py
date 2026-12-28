@@ -27,7 +27,7 @@ import httpx
 from bs4 import BeautifulSoup
 from playwright.async_api import Error as BrowserError, async_playwright
 
-from . import credentials
+from . import credentials, runtime
 from .parsers import SourceError
 
 JWGL = "https://fdjwgl.fudan.edu.cn"
@@ -354,6 +354,10 @@ async def _prepare_context(context, root: Path, *, manual: bool) -> None:
 @asynccontextmanager
 async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ...] = (),
                   user_agent: str | None = None, reusable: bool = False):
+    from .performance import activity
+    stats = activity.get()
+    if stats is not None:
+        stats.browser = True
     profile = root / "chromium"
     if not manual and not profile.exists():
         raise login_required()
@@ -367,11 +371,14 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
                             and not pool.context.browser.is_connected())
             if pool.key != key or pool.context is None or disconnected:
                 await pool.close_current()
+                runtime.allow_launch()
                 profile = prepare_browser(root)
                 pcm = async_playwright()
                 playwright = await pcm.__aenter__()
                 try:
                     kwargs = _launch_options(profile, manual=False, extra_args=extra_args, user_agent=user_agent)
+                    if stats is not None:
+                        stats.launches += 1
                     context = await playwright.chromium.launch_persistent_context(**kwargs)
                     await _prepare_context(context, root, manual=False)
                 except BaseException:
@@ -390,7 +397,7 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
                 if sys.platform == "win32" and pool.context is not None:
                     with suppress(BrowserError, OSError, ValueError):
                         _save_win_cookies(root, await pool.context.cookies())
-                if failed:
+                if failed or (runtime.managed.get() and runtime.low()):
                     await pool.close_current()
                 else:
                     pool.schedule_reclaim()
@@ -398,9 +405,12 @@ async def browser(root: Path, *, manual: bool = False, extra_args: tuple[str, ..
 
     # A pooled context owns the same persistent profile even when idle.
     await discard_pooled_browser()
+    runtime.allow_launch()
     profile = prepare_browser(root)
     async with async_playwright() as playwright:
         kwargs = _launch_options(profile, manual=manual, extra_args=extra_args, user_agent=user_agent)
+        if stats is not None:
+            stats.launches += 1
         context = await playwright.chromium.launch_persistent_context(**kwargs)
         try:
             await _prepare_context(context, root, manual=manual)
@@ -543,7 +553,9 @@ async def get_body(context, url: str, referer: str, *, xhr: bool = False) -> str
         if https_parts(url).hostname != urlsplit(JWGL).hostname:
             raise SourceError("invalid_input", "教务 HTTP 会话只允许访问官方教务域名。")
         try:
-            response = await context.request.get(url, timeout=12, follow_redirects=False, headers=headers)
+            from .performance import measure
+            with measure():
+                response = await context.request.get(url, timeout=12, follow_redirects=False, headers=headers)
         except httpx.HTTPError:
             raise SourceError("request_failed", "教务接口连接失败或超时。") from None
         _check_body_response(url, str(response.url), response.status_code, response.headers)
