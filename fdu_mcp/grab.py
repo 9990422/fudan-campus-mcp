@@ -363,8 +363,47 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
                         f"{'、'.join(task.times)}。")
 
 
+@contextlib.contextmanager
+def readonly_store(root):
+    """A consistent committed snapshot, without a migration or a writer lock."""
+    path = root / "tasks.sqlite3"
+    if path.is_file():
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
+            db.execute("BEGIN")
+            if db.execute("PRAGMA user_version").fetchone()[0]:
+                yield db
+                return
+    yield None
+
+
+def legacy_tasks(root):
+    path = root / "tasks.json"
+    if not path.is_file():
+        return []
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(rows, list):
+        raise ValueError("Invalid legacy data")
+    tasks = [Task.model_validate(row) for row in rows]
+    if len({t.id for t in tasks}) != len(tasks):
+        raise ValueError("Duplicate task")
+    return tasks
+
+
 def overview(task_id: str | None = None, keep: int = 10) -> Overview:
-    tasks = load_tasks()
+    root = root_dir()
+    try:
+        with readonly_store(root) as db:
+            if db is None:
+                tasks = legacy_tasks(root)
+            else:
+                if task_id:
+                    rows = db.execute("SELECT payload FROM tasks WHERE id=?", (task_id,))
+                else:
+                    rows = db.execute("""SELECT payload FROM tasks
+                        ORDER BY json_extract(payload,'$.created_at') DESC, rowid LIMIT ?""", (max(1, keep),))
+                tasks = [Task.model_validate_json(row[0]) for row in rows]
+    except (sqlite3.Error, OSError, ValueError):
+        return Overview(status="request_failed", message="任务库暂时无法读取，未修改任何任务。")
     if task_id:
         found = [item for item in tasks if item.id == task_id]
         return Overview(status="ok" if found else "empty", tasks=found,
@@ -959,7 +998,6 @@ def register(server, *, read_only: bool = False) -> None:
     @server.tool(annotations=read_hint)
     async def fudan_venue_grab_status(task_id: str | None = None) -> Overview:
         """查看已登记的预约任务：排队中／预热中／已抢到／失败原因。不传 task_id 时返回最近 10 条。"""
-        await asyncio.to_thread(recover)
         result = await asyncio.to_thread(overview, task_id)
         for task in result.tasks:
             task.phone = ""

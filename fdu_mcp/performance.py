@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import ceil
 from pathlib import Path
-import json
 import sqlite3
 from time import monotonic
 
@@ -186,34 +185,16 @@ def history(root, days=None):
 
 def task_counts(root):
     """Health must not join the task writer, create files or migrate legacy data."""
-    path = root / "tasks.sqlite3"
-    if path.is_file():
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
-            db.execute("BEGIN")
-            if db.execute("PRAGMA user_version").fetchone()[0]:
-                # Only the state and count leave SQLite, never the task payloads.
-                counts = dict(db.execute("""
-                    SELECT json_extract(payload, '$.status') AS state, count(*)
-                    FROM tasks GROUP BY state"""))
-                if not all(isinstance(state, str) and state for state in counts):
-                    raise ValueError("Missing task state")
-                return counts
-    legacy = root / "tasks.json"
-    if not legacy.is_file():
-        return {}
-    from .grab import Task
-    rows = json.loads(legacy.read_text(encoding="utf-8"))
-    if not isinstance(rows, list):
-        raise ValueError("Invalid legacy data")
-    counts = Counter()
-    seen = set()
-    for row in rows:
-        task = Task.model_validate(row)
-        if task.id in seen:
-            raise ValueError("Duplicate task")
-        seen.add(task.id)
-        counts[task.status] += 1
-    return dict(counts)
+    from . import grab
+    with grab.readonly_store(root) as db:
+        if db is None:
+            return dict(Counter(task.status for task in grab.legacy_tasks(root)))
+        counts = dict(db.execute("""
+            SELECT json_extract(payload, '$.status') AS state, count(*)
+            FROM tasks GROUP BY state"""))
+        if not all(isinstance(state, str) and state for state in counts):
+            raise ValueError("Missing task state")
+        return counts
 
 
 def service_memory():
