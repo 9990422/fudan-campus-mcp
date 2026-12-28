@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+import httpx
 
 from fdu_mcp import campus_gateway, forum, live
 from fdu_mcp.__main__ import (
@@ -504,6 +506,51 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             run.return_value = [{"id": 9, "division_id": 1, "time_updated": "2026-12-28T13:05:06Z"}]
             result = await fudan_forum_latest(limit=1)
             self.assertEqual((result.status, "如需继续查" in result.message), ("ok", False))
+
+    async def test_pictures_come_only_from_the_picture_site(self):
+        async def chunks(*parts):
+            for part in parts:
+                yield part
+
+        def answer(status, *parts):
+            context = AsyncMock()
+            context.request.stream_get = Mock(return_value=AsyncMock())
+            response = context.request.stream_get.return_value.__aenter__.return_value
+            response.status_code, response.aiter_bytes = status, lambda: chunks(*parts)
+            return context
+
+        path = "/i/2026/12/01/a-B_9.JPG"
+        context = answer(200, b"ab", b"c")
+        self.assertEqual(await campus_gateway.picture(context, path), b"abc")
+        self.assertEqual(context.request.stream_get.call_args.args, (campus_gateway.IMAGE + path,))
+        for refused in ("", "/i/2026/12/01/../a.png", "/i/2026/12/01/a.png?x=1", "/i/2026/12/01/a.svg", "/i/2026/12/01/a.png\n", "/api/upload", "https://example.invalid/i/2026/12/01/a.png"):
+            context = answer(200, b"abc")
+            with self.assertRaises(SourceError):
+                await campus_gateway.picture(context, refused)
+            context.request.stream_get.assert_not_called()
+        with patch.object(campus_gateway, "PICTURE_MAX_BYTES", 3):
+            with self.assertRaisesRegex(SourceError, "上限"):
+                await campus_gateway.picture(answer(200, b"ab", b"cd"), path)
+        for status, expected in ((302, "login_required"), (404, "request_failed")):
+            with self.assertRaises(SourceError) as raised:
+                await campus_gateway.picture(answer(status), path)
+            self.assertEqual(raised.exception.status, expected)
+
+    async def test_picture_signs_in_again_once(self):
+        expired = SourceError("login_required", "虚构")
+        for outcomes, status in (([expired, b"abc"], None), ([expired, expired], "login_required"), ([httpx.ReadTimeout("虚构")], "request_failed"),
+                                 ([SourceError("unsupported", "虚构")], "unsupported"), ([forum_vpn.MalformedCookies(), b"abc"], None)):
+            with self.subTest(outcomes=outcomes), TemporaryDirectory() as directory, \
+                    patch.object(forum_vpn.browser, "state_dir", return_value=Path(directory)), \
+                    patch.object(forum_vpn, "_gateway_request", AsyncMock(side_effect=outcomes)) as asked, \
+                    patch.object(forum_vpn, "read", AsyncMock()) as renewed:
+                if status is None:
+                    self.assertEqual(await forum_vpn.picture("/i/2026/12/01/a.png"), b"abc")
+                else:
+                    with self.assertRaises(SourceError) as raised:
+                        await forum_vpn.picture("/i/2026/12/01/a.png")
+                    self.assertEqual(raised.exception.status, status)
+                self.assertEqual((asked.await_count, renewed.await_count), (len(outcomes), len(outcomes) - 1))
 
     async def test_forum_my_covers_favorites_subscriptions_holes_and_floors(self):
         hole = {
