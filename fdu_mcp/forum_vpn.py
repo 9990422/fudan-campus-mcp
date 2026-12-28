@@ -18,6 +18,7 @@ DANKE = campus_gateway.DANKE
 AUTH = campus_gateway.FORUM_AUTH
 MISSING_VPN = webvpn_cas.MANUAL
 MISSING_FORUM = "需要登录旦挞茶楼。请在 RN 专用浏览器的登录终端输入 forum。"
+REPLY_UNKNOWN = "回复结果未知，请检查原帖，不要自动重发。"
 VPN_AUTO_LOCK = asyncio.Lock()
 
 
@@ -27,6 +28,10 @@ class BrowserRequired(Exception):
 
 class PageRejected(SourceError):
     """An older read endpoint can reject a larger page size."""
+
+
+class Unclear(SourceError):
+    """The gateway failed or its answer is unreadable, so a write may still have happened."""
 
 
 class GatewayRequest:
@@ -67,14 +72,15 @@ async def request_json(context, url, *, token=None, data=None, post=False):
         if not post and response.status in (400, 422) and re.search(r"/holes/\d+/floors\?", url):
             raise PageRejected("request_failed", f"茶楼楼层分页请求失败（HTTP {response.status}）。")
         if response.status not in (200, 201):
-            raise SourceError("request_failed", f"茶楼 WebVPN 请求失败（HTTP {response.status}）。")
+            failure = Unclear if response.status >= 500 else SourceError
+            raise failure("request_failed", f"茶楼 WebVPN 请求失败（HTTP {response.status}）。")
         body = await response.text()
         if body.lstrip().startswith("<") and browser.auth_html(body):
             raise SourceError("login_required", MISSING_VPN)
         try:
             return 200, json.loads(body)
         except ValueError:
-            raise SourceError("structure_changed", "茶楼 WebVPN 没有返回可识别的 JSON。") from None
+            raise Unclear("structure_changed", "茶楼 WebVPN 没有返回可识别的 JSON。") from None
     finally:
         await response.dispose()
 
@@ -211,11 +217,22 @@ async def sign_in_vpn(context, root):
 
 
 async def with_vpn(context, root, url, **kwargs):
-    return await using_vpn(context, root, lambda: request_json(context, url, **kwargs),
-                           allow_direct=not kwargs.get("post"))
+    post = kwargs.get("post")
+
+    async def send():
+        try:
+            return await request_json(context, url, **kwargs)
+        except (Unclear, browser.BrowserError, OSError, TimeoutError):
+            # Signing in and refreshing also post, but only a reply publishes anything.
+            if post and not url.startswith(AUTH):
+                raise SourceError("request_failed", REPLY_UNKNOWN) from None
+            raise
+
+    return await using_vpn(context, root, send, allow_direct=not post,
+                           publishing=bool(post and not url.startswith(AUTH)))
 
 
-async def using_vpn(context, root, load, *, allow_direct=False):
+async def using_vpn(context, root, load, *, allow_direct=False, publishing=False):
     try:
         response = await load()
     except SourceError as error:
@@ -228,7 +245,12 @@ async def using_vpn(context, root, load, *, allow_direct=False):
         async with VPN_AUTO_LOCK:
             await sign_in_vpn(context, root)
             response = await load()
-    token_file(root).with_name("uis-manual-login-required").unlink(missing_ok=True)
+    try:
+        token_file(root).with_name("uis-manual-login-required").unlink(missing_ok=True)
+    except OSError:
+        # The gateway has already answered. A local cleanup failure cannot undo a reply.
+        if not publishing:
+            raise
     return response
 
 
@@ -348,6 +370,17 @@ async def read_with_session(load, *, retry_on_timeout: bool = True):
             return await load(context, root)
 
 
+async def remember_result(context, root, payload, post):
+    if not isinstance(payload, (list, dict)):
+        return
+    try:
+        await remember_vpn(context, root)
+    except (browser.BrowserError, OSError):
+        # The reply is already out. Failing to save cookies must not report it as failed.
+        if not post:
+            raise
+
+
 async def read_in_browser(context, root, path, parameters, *, base=FORUM, data=None, post=False):
     path_to_token = token_file(root)
     if not path_to_token.exists():
@@ -357,8 +390,7 @@ async def read_in_browser(context, root, path, parameters, *, base=FORUM, data=N
     url = f"{base}{path}?{query}" if query else f"{base}{path}"
     status, payload = await with_vpn(context, root, url, token=access, data=data, post=post)
     if status in (200, 201):
-        if isinstance(payload, (list, dict)):
-            await remember_vpn(context, root)
+        await remember_result(context, root, payload, post)
         return payload
     status, refreshed = await with_vpn(context, root, AUTH + "/refresh", token=refresh, post=True)
     if status == 401:
@@ -370,6 +402,5 @@ async def read_in_browser(context, root, path, parameters, *, base=FORUM, data=N
     status, payload = await with_vpn(context, root, url, token=access, data=data, post=post)
     if status == 401:
         raise SourceError("login_required", MISSING_FORUM)
-    if isinstance(payload, (list, dict)):
-        await remember_vpn(context, root)
+    await remember_result(context, root, payload, post)
     return payload

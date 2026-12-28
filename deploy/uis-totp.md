@@ -4,12 +4,12 @@ Linux 自托管实例可以为食堂查询选配 UIS 已绑定的 TOTP。程序�
 
 ## 配置
 
-先按 [README](../README.md) 配置专用服务账户及 UIS 密码助手。以下命令假定项目安装在 `/opt/fudan-course-mcp`，运行账户为 `fdu-mcp`。助手、sudoers 文件和助手的上级目录应由管理员持有，服务账户仅有读取与执行权限。
+先按 [README](../README.md) 配置专用服务账户及 UIS 密码助手。以下命令假定项目安装在 `/opt/fudan-course-mcp`，运行账户为 `fdu-mcp`。助手、sudoers 文件和助手的上级目录应由管理员持有，服务账户仅有读取与执行权限；否则服务账户替换助手后就能以 root 身份运行任意命令。
 
 ```sh
 cd /opt/fudan-course-mcp
-sudo chown root:root deploy/read-rn-otp-credential deploy/rn-credentials-admin.py
-sudo chmod 755 deploy/read-rn-otp-credential deploy/rn-credentials-admin.py
+sudo chown root:root . deploy deploy/read-rn-otp-credential deploy/rn-credentials-admin.py
+sudo chmod 755 . deploy deploy/read-rn-otp-credential deploy/rn-credentials-admin.py
 sudo visudo -cf deploy/rn-otp-credential.sudoers
 sudo install -o root -g root -m 0440 deploy/rn-otp-credential.sudoers /etc/sudoers.d/fdu-mcp-otp
 sudo visudo -c

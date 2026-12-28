@@ -147,6 +147,7 @@ def clear_browser(root: Path) -> None:
     (root / "elearning-login.pending").unlink(missing_ok=True)
     (root / "gateway-session.json").unlink(missing_ok=True)
     (root / "webvpn-manual-login-required").unlink(missing_ok=True)
+    (root / "forum" / "webvpn-token.json").unlink(missing_ok=True)
     (root / "forum" / "gateway-session.json").unlink(missing_ok=True)
     (root / "forum" / "gateway-last-success.json").unlink(missing_ok=True)
     (root / "forum" / "tags-cache.json").unlink(missing_ok=True)
@@ -305,14 +306,24 @@ async def discard_pooled_browser() -> None:
         await pool.close_current()
 
 
+def _chrome_installed() -> bool:
+    """Look in the folders Playwright searches on Windows, so that both agree on whether Chrome is there."""
+    folders = [os.environ.get(name) for name in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)")]
+    if drive := os.environ.get("HOMEDRIVE"):  # An MCP client may start us without PROGRAMFILES.
+        folders += [f"{drive}/Program Files", f"{drive}/Program Files (x86)"]
+    return any(folder and (Path(folder) / "Google/Chrome/Application/chrome.exe").is_file() for folder in folders)
+
+
 def _launch_options(profile: Path, *, manual: bool, extra_args: tuple[str, ...], user_agent: str | None) -> dict:
     args = ["--disable-sync", "--disable-background-networking", "--disable-crash-reporter",
             "--disable-breakpad", "--disk-cache-size=1", "--renderer-process-limit=3", *extra_args]
-    options = (
-        {"channel": "chrome"}
-        if sys.platform in {"darwin", "win32"} or Path("/usr/bin/google-chrome").is_file()
-        else {"executable_path": "/usr/bin/chromium"}
-    )
+    if sys.platform == "win32":
+        # Edge ships with Windows. It signs its window in with the Windows account, so --disable-sync must stay.
+        options = {"channel": "chrome" if _chrome_installed() else "msedge"}
+    elif sys.platform == "darwin" or Path("/usr/bin/google-chrome").is_file():
+        options = {"channel": "chrome"}
+    else:
+        options = {"executable_path": "/usr/bin/chromium"}
     return {
         "user_data_dir": profile,
         "headless": not manual,

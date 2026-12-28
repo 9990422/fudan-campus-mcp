@@ -159,9 +159,12 @@ class ReleaseTest(unittest.IsolatedAsyncioTestCase):
     def test_bad_dates_conflicts_and_unique_venues(self):
         for day,slot in [("2030-02-30","08:00-09:00"),("2042-09-08","20:00-19:00")]:
             self.assertEqual(grab.schedule(day,"test",[slot]).status,"invalid_input")
-        a = grab.schedule("2042-09-08","test",["08:00-09:00"])
-        self.assertEqual(a.task_id,grab.schedule("2042-09-08","test",["08:00-09:00"]).task_id)
-        self.assertEqual(grab.schedule("2042-09-08","test",["08:30-09:30"]).status,"invalid_input")
+        phone = "13800138000"
+        a = grab.schedule("2042-09-08","test",["08:00-09:00"],phone)
+        self.assertEqual(a.status,"ok")
+        self.assertEqual(a.task_id,grab.schedule("2042-09-08","test",["08:00-09:00"],phone).task_id)
+        conflict = grab.schedule("2042-09-08","test",["08:30-09:30"],phone)
+        self.assertEqual((conflict.status,conflict.task_id),("invalid_input",a.task_id))
         with self.assertRaises(grab.SourceError):
             grab._pick([venue.Venue(id="1",name="test A"),venue.Venue(id="2",name="test B")],"test")
 

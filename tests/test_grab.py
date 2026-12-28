@@ -2,10 +2,11 @@
 import asyncio
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import Barrier
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -68,12 +69,104 @@ class GrabScheduleTest(unittest.TestCase):
     def test_cancel_unknown_task(self):
         self.assertEqual(grab.cancel("g-000000").status, "invalid_input")
 
-    def _seed_due_task(self, status="scheduled"):
+    def test_schedule_requires_a_phone(self):
+        for phone in ("", "138-0013", "12345"):
+            with self.subTest(phone=phone):
+                plan = grab.schedule("2042-09-08", "江湾 羽毛球", ["19:00-20:00"], phone)
+                self.assertEqual(plan.status, "invalid_input")
+                self.assertIn("手机号", plan.message)
+        self.assertEqual(grab.load_tasks(), [])
+
+    def test_schedule_warns_until_a_timer_has_run(self):
+        warning = "没有检测到定时执行器"
+        launch = datetime(2042, 9, 1, 6, 56, 30, tzinfo=grab.SHANGHAI)
+
+        def register(moment, slot):
+            with patch.object(grab, "now", return_value=moment):
+                plan = grab.schedule("2042-09-08", "测试场馆", [slot], "13800138000")
+            self.assertEqual(plan.status, "ok")
+            return plan.message
+
+        def run_due(moment, *extra):
+            with patch.object(grab, "now", return_value=moment), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(grab.main(["--due", *extra]), 0)
+
+        self.assertIn(warning, register(launch, "08:00-09:00"))
+        run_due(launch.replace(hour=12))            # 其他时间手动跑一次，不说明配置了定时任务
+        run_due(launch, "--dry")
+        self.assertIn(warning, register(launch, "09:00-10:00"))
+        run_due(launch)
+        self.assertNotIn(warning, register(launch.replace(hour=20), "10:00-11:00"))
+        # 重复登记同一个任务时，提示也要跟着当时的情况走
+        self.assertNotIn(warning, register(launch.replace(hour=20), "08:00-09:00"))
+        self.assertIn(warning, register(launch + timedelta(days=2), "08:00-09:00"))
+
+    def test_status_says_when_nobody_ran_a_task(self):
         moment = grab.now()
-        task = grab.Task(id="g-race", day=moment.date().isoformat(), venue_name="测试场馆",
+        tasks = [grab.Task(id=name, day="2042-09-08", venue_name="测试场馆", times=["19:00-20:00"],
+                           fire_at=grab._stamp(moment + shift))
+                 for name, shift in (("g-late", timedelta(hours=-1)), ("g-soon", timedelta(hours=1)))]
+        grab.save_tasks(tasks)
+        message = grab.overview().message
+        self.assertIn("g-late 已过放号时刻仍未执行", message)
+        self.assertNotIn("g-soon", message)
+        self.assertNotIn("未执行", grab.overview("g-soon").message)
+        self.assertEqual(grab.load_tasks(), tasks)
+
+    def _seed_due_task(self, status="scheduled", phone="13800138000"):
+        moment = grab.now()
+        task = grab.Task(id="g-race", day=moment.date().isoformat(), venue_name="测试场馆", phone=phone,
                          times=["19:00-20:00"], status=status, fire_at=grab._stamp(moment))
         grab.save_tasks([task])
         return task
+
+    def test_saved_task_without_a_phone_fails_before_any_request(self):
+        task = self._seed_due_task(phone="")
+        with (patch.object(grab, "clock_offset") as clock,
+              patch.object(grab, "_execute", new_callable=AsyncMock) as worker):
+            asyncio.run(grab.execute([task]))
+        clock.assert_not_called()
+        worker.assert_not_awaited()
+        saved = grab.overview(task.id).tasks[0]
+        self.assertEqual(saved.status, "failed")
+        self.assertIn("手机号", saved.reason)
+
+    def test_startup_crash_fails_the_task_instead_of_leaving_it_running(self):
+        for crash in (browser.BrowserError("Chromium distribution 'chrome' is not found"), OSError("disk")):
+            with self.subTest(crash=crash):
+                task = self._seed_due_task()
+                with (patch.object(grab, "clock_offset", return_value=0),
+                      patch.object(grab, "_profile", return_value=contextlib.nullcontext(Path(self.temp.name))),
+                      patch.object(grab, "_execute", side_effect=crash),
+                      self.assertLogs(grab.LOG, "ERROR"), contextlib.redirect_stdout(io.StringIO())):
+                    self.assertEqual(grab.main(["--task", task.id]), 1)
+                saved = grab.overview(task.id).tasks[0]
+                self.assertEqual(saved.status, "failed")
+                self.assertIn("未提交预约", saved.reason)
+                self.assertIn(type(crash).__name__, saved.reason)
+                self.assertNotIn(str(crash), saved.reason)
+
+    def test_clear_history_forgets_finished_tasks_and_their_phones(self):
+        self.assertEqual(grab.clear_history(), (0, 0))
+        self.assertFalse(grab.root_dir().exists())      # 没用过抢场就不必建库
+
+        moment = grab.now()
+        rows = [grab.Task(id=name, day="2042-09-08", venue_name="测试场馆", times=["19:00-20:00"], phone=phone,
+                          status=status, fire_at=grab._stamp(moment + timedelta(hours=shift)))
+                for name, phone, status, shift in (
+                    ("g-booked", "13900000001", "booked", -30), ("g-missed", "13900000002", "scheduled", -30),
+                    ("g-stuck", "13900000003", "running", -30), ("g-next", "13900000004", "scheduled", 30))]
+        grab.root_dir().mkdir()
+        grab._store().write_text(json.dumps([row.model_dump() for row in rows]))
+        self.assertEqual(grab.clear_history(), (1, 1))
+
+        self.assertEqual([(task.id, task.status) for task in grab.load_tasks()],
+                         [("g-stuck", "interrupted"), ("g-next", "scheduled")])
+        self.assertFalse(grab._store().exists())
+        left = b"".join(path.read_bytes() for path in grab.root_dir().iterdir())
+        for phone in (b"13900000001", b"13900000002", b"13900000003"):
+            self.assertNotIn(phone, left)
+        self.assertIn(b"13900000004", left)
 
     def test_two_workers_only_execute_one_claim(self):
         self._seed_due_task()
