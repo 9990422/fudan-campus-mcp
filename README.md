@@ -450,7 +450,7 @@ DDL 查询遇到日历明确提示登录失效或限流时，不再向每门课�
 | :--- | :--- | :--- | :--- |
 | **Python** | 3.11 及以上 | `brew install python@3.12` | `sudo apt install python3 python3-venv` |
 | **uv** | 最新版包管理器 | `brew install uv` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
-| **浏览器** | Google Chrome 或 Chromium | 安装桌面版 [Google Chrome](https://www.google.com/chrome/) | 安装 Google Chrome 或 `sudo apt install chromium` |
+| **浏览器** | Google Chrome 或 Chromium；Windows 没装 Chrome 时自动用系统自带的 Edge | 安装桌面版 [Google Chrome](https://www.google.com/chrome/) | 安装 Google Chrome 或 `sudo apt install chromium` |
 | **Poppler**（可选） | 提供 `pdftotext`（用于公开排考 PDF 补充） | `brew install poppler` | `sudo apt install poppler-utils` |
 
 > **说明**：若未安装 `pdftotext`，个人课表与教务「我的考试」等核心功能仍可正常使用，仅跳过公开排考 PDF 补充解析。
@@ -498,6 +498,8 @@ uv run --no-sync python -m fdu_mcp login
 7. **完成退出**：在终端输入 `done` 并回车关闭登录浏览器。
 
 > **关于登录保持**：关闭浏览器后，只要学校会话仍有效即可直接查询；若遇到会话过期，且未配置自动重登或触发了验证码 / 二次验证，再次运行 `login` 即可。
+>
+> **Windows 上用 Edge**：没装 Chrome 时自动使用。Edge 会自动用 Windows 的微软账号登录这个窗口，但项目启动它时已关闭同步。以后装了 Chrome 会改用 Chrome，可能要重新登录一次；浏览器打不开时先运行 `clear-session`。
 
 ---
 
