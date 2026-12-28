@@ -4,7 +4,7 @@ import os
 import re
 import stat
 import tempfile
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -31,6 +31,7 @@ SEAT_PATH = "/api/Seat/seat"
 MY_SEAT_PATH = "/api/Member/seat"
 AREA_CACHE_TTL = 60
 AREA_CACHE_LIMIT = 16
+PRECHECK_SECONDS = 2.0
 
 
 class Area(BaseModel):
@@ -41,6 +42,8 @@ class Area(BaseModel):
 
 
 _area_cache: dict[tuple[Path, bytes, str], tuple[float, dict[str, Area]]] = {}
+# A hint may skip an optional negative check, never the official booking checks.
+_recent_open_slot = None
 
 
 class Slot(BaseModel):
@@ -169,14 +172,21 @@ def free_seats(data) -> list[str]:
 
 
 async def ready(page, root: Path):
-    response = await browser.navigate(page, HOME, inspect_auth=False)
+    with performance.library_phase("page_load"):
+        response = await browser.navigate(page, HOME, inspect_auth=False)
     if not response.ok:
         raise SourceError("request_failed", f"图书馆预约系统返回 HTTP {response.status}。")
+    with performance.library_phase("session_wait"):
+        return await _wait_session(page, root)
+
+
+async def _wait_session(page, root):
     submitted = False
     previous_attempt = (root / LOGIN_ATTEMPT).exists()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 34
     while loop.time() < deadline:
+        tick = loop.time()
         if "/pageVerify" in page.url and page.url.startswith(H5):
             raise login_required()
         # UIS and the H5 can replace the document between inspection and evaluation.
@@ -186,10 +196,26 @@ async def ready(page, root: Path):
                     raise login_required()
                 if previous_attempt and await page.locator(credentials.ACCOUNT_SELECTOR).count():
                     raise login_required()
-                submitted = await credentials.submit_password(page, root, keyboard=True, attempt_file=LOGIN_ATTEMPT)
-            if page.url.startswith(H5) and await page.evaluate("Boolean(sessionStorage.getItem('token'))"):
-                return
-        await page.wait_for_timeout(250)
+                with performance.library_phase("uis"), performance.measure(login=True):
+                    submitted = await credentials.submit_password(page, root, keyboard=True, attempt_file=LOGIN_ATTEMPT)
+            if page.url.startswith(H5):
+                # Wait inside the document instead of polling the driver every 250 ms.
+                # A navigation or verification page must go back through the outer checks.
+                signal = await page.wait_for_function(
+                    "() => Boolean(sessionStorage.getItem('token')) || location.href.includes('/pageVerify')",
+                    polling=50, timeout=250)
+                await signal.dispose()
+                if not page.url.startswith(H5) or "/pageVerify" in page.url:
+                    continue
+                token = valid_token(await page.evaluate("sessionStorage.getItem('token')"))
+                if page.url.startswith(H5) and "/pageVerify" not in page.url:
+                    if not token:
+                        raise login_required()
+                    return token
+        # Navigation can interrupt a wait immediately. Bound driver work on errors.
+        delay = .25 - (loop.time() - tick)
+        if delay > 0:
+            await page.wait_for_timeout(round(delay * 1000))
     if browser.auth_url(page.url) or (page.url.startswith(H5) and "#/login" in page.url):
         raise login_required()
     raise SourceError("request_failed", "图书馆未在 UIS 回跳后建立预约会话。")
@@ -282,6 +308,15 @@ async def list_areas(client, token, day):
 
 
 async def submit(page, request, slot: Slot) -> Result:
+    with performance.library_phase("selection"):
+        button = await _select_button(page, request, slot)
+    if isinstance(button, Result):
+        return button
+    with performance.library_phase("submit"):
+        return await _confirm(page, request, button)
+
+
+async def _select_button(page, request, slot):
     query = urlencode({"date": request.day, "area": request.area_id})
     await page.goto(H5 + "#/seat-select?" + query, wait_until="domcontentloaded", timeout=12000)
     start, end = slot.starts_at.strftime("%H:%M"), slot.ends_at.strftime("%H:%M")
@@ -301,8 +336,11 @@ async def submit(page, request, slot: Slot) -> Result:
     except browser.BrowserError:
         if browser.auth_url(page.url) or "/pageVerify" in page.url:
             raise login_required() from None
-        return Result(status="unavailable", message="无法在学校页面确认该时段和座位仍可预约。")
+        return Result(status="request_failed", message="学校页面加载或选座失败，尚未提交预约。")
+    return button
 
+
+async def _confirm(page, request, button):
     try:
         async with page.expect_response(
             lambda response: response.url == ORIGIN + CONFIRM_PATH and response.request.method == "POST",
@@ -383,10 +421,17 @@ def booking_validation(request: live.LibraryQuery) -> Result | None:
     return None
 
 
-async def lookup(client, token, request, *, page=None, root=None) -> Result:
+def _slot_key(root, token, request):
+    return (root, sha256(token.encode()).digest(), request.day, request.area_id,
+            request.start_time, request.end_time)
+
+
+async def lookup(client, token, request, *, page=None, root=None, preview=False) -> Result | None:
+    global _recent_open_slot
     if invalid := booking_validation(request):
         return invalid
-    key = (root, sha256(token.encode()).digest(), request.day) if root is not None and not is_booking(request) else None
+    key = (root, sha256(token.encode()).digest(), request.day) if root is not None and (
+        preview or not is_booking(request)) else None
     cached = _area_cache.get(key) if key is not None else None
     area = cached[1].get(request.area_id) if cached and cached[0] > monotonic() else None
     # A catalog lookup has no area_id. Reuse the same dated, token-bound index.
@@ -431,6 +476,8 @@ async def lookup(client, token, request, *, page=None, root=None) -> Result:
     }))
     details = {"area": area, "slot": slot, "fetched_at": datetime.now(TZ)}
     if not is_booking(request):
+        if root is not None:
+            _recent_open_slot = (monotonic() + 30, _slot_key(root, token, request)) if seats else None
         return Result(status="ok" if seats else "empty", message="学校当前标为可选的座位。",
                       available_count=len(seats), available_seats=seats[:request.limit], **details)
     if request.any_seat:
@@ -441,14 +488,18 @@ async def lookup(client, token, request, *, page=None, root=None) -> Result:
         request = request.model_copy(update={"seat": seats[0], "any_seat": False})
     elif request.seat not in seats:
         return Result(status="unavailable", message="该座位已不在学校可选列表中。", **details)
+    if preview:
+        # A positive preview never authorizes a write. Re-read the full selection in the H5 session.
+        return None
     submitted_at = datetime.now(TZ)
     result = await submit(page, request, slot)
     if result.status == "ok":
         receipt = None
         try:
-            async with asyncio.timeout(3):
-                data = await read_api(client, token, MY_SEAT_PATH, {"page": 1, "limit": 10})
-                receipt = receipt_appointment(data, area, request, submitted_at)
+            with performance.library_phase("receipt"):
+                async with asyncio.timeout(3):
+                    data = await read_api(client, token, MY_SEAT_PATH, {"page": 1, "limit": 10})
+                    receipt = receipt_appointment(data, area, request, submitted_at)
         except (SourceError, httpx.HTTPError, OSError, TimeoutError, ValueError):
             # The school already accepted the booking. Never retry the write.
             pass
@@ -479,8 +530,7 @@ async def read_in_browser(context, root, request: live.LibraryQuery) -> Result:
         return invalid
     page = await context.new_page()
     try:
-        await ready(page, root)
-        token = valid_token(await page.evaluate("sessionStorage.getItem('token')"))
+        token = await ready(page, root)
         if token is None:
             raise login_required()
         async with http_session.direct_client(scope=("library", root), timeout=10) as client:
@@ -500,6 +550,26 @@ async def read_in_browser(context, root, request: live.LibraryQuery) -> Result:
             await page.close()
 
 
+async def _preview(root, token, request):
+    """Only a definite negative can stop the flow. No browser or submission here."""
+    hint = _recent_open_slot
+    if hint and hint[0] > monotonic() and hint[1] == _slot_key(root, token, request):
+        return None
+    with performance.library_phase("precheck"):
+        try:
+            async with asyncio.timeout(PRECHECK_SECONDS):
+                async with http_session.direct_client(scope=("library", root), timeout=PRECHECK_SECONDS) as client:
+                    result = await lookup(client, token, request, root=root, preview=True)
+                    if result and result.status in ("unavailable", "empty"):
+                        return result
+        except SourceError as error:
+            if error.status != "login_required":
+                raise
+        except (TimeoutError, httpx.TransportError):
+            pass  # No write attempted. Fall back to the original browser flow once.
+    return None
+
+
 async def query(request: live.LibraryQuery) -> Result:
     try:
         date.fromisoformat(request.day)
@@ -516,7 +586,11 @@ async def query(request: live.LibraryQuery) -> Result:
         if active is not None:
             return active
         with browser.profile_lock() as root:
-            if not is_booking(request) and (token := load_token(root)):
+            token = load_token(root)
+            if token and is_booking(request):
+                if negative := await _preview(root, token, request):
+                    return negative
+            elif token:
                 async with http_session.direct_client(scope=("library", root), timeout=10) as client:
                     try:
                         return await lookup(client, token, request, root=root)
@@ -524,7 +598,9 @@ async def query(request: live.LibraryQuery) -> Result:
                         if error.status != "login_required":
                             raise
                         (root / SESSION_FILE).unlink(missing_ok=True)
-            async with browser.browser(root) as context:
+            async with AsyncExitStack() as stack:
+                with performance.library_phase("startup"):
+                    context = await stack.enter_async_context(browser.browser(root))
                 return await read_in_browser(context, root, request)
     except SourceError as error:
         return Result(status=error.status, message=str(error))

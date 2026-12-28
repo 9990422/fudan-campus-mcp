@@ -16,6 +16,7 @@ MAX_EVENTS = 2000
 MAX_JOURNAL_BYTES = 1024 * 1024
 BUSINESS_RESULTS = ("unavailable", "rejected", "unsupported")
 NON_ERRORS = ("ok", "empty", "partial", "invalid_input", *BUSINESS_RESULTS)
+LIBRARY_PHASES = ("precheck", "startup", "page_load", "session_wait", "uis", "selection", "submit", "receipt")
 
 
 @dataclass
@@ -29,6 +30,7 @@ class Activity:
     in_flight: int = 0
     network_start: float = 0
     network_seconds: float = 0
+    phases_ms: dict[str, int] | None = None
 
     @property
     def network_wall_ms(self):
@@ -62,7 +64,23 @@ def measure(login=False):
                 stats.network_ms += elapsed
 
 
-def record(root, event, *, network_wall_ms=None):
+@contextmanager
+def library_phase(name):
+    stats = activity.get()
+    if stats is None:
+        yield
+        return
+    start = monotonic()
+    try:
+        yield
+    finally:
+        if stats.phases_ms is None:
+            stats.phases_ms = {}
+        elapsed = round((monotonic() - start) * 1000)
+        stats.phases_ms[name] = stats.phases_ms.get(name, 0) + elapsed
+
+
+def record(root, event, *, network_wall_ms=None, phases_ms=None):
     if not root.is_dir():
         return
     with closing(sqlite3.connect(root / JOURNAL, timeout=.1)) as db, db:
@@ -80,6 +98,16 @@ def record(root, event, *, network_wall_ms=None):
             db.execute("""CREATE TRIGGER IF NOT EXISTS expire_network_wall AFTER DELETE ON calls
                         BEGIN DELETE FROM network_wall WHERE id=OLD.id; END""")
             db.execute("INSERT INTO network_wall VALUES(?,?)", (row_id,network_wall_ms))
+        if phases_ms and event[0] in ("fudan_library_seats", "fudan_library_book_seat"):
+            # Two rows at most. Leave the old positional INSERT and summary path intact.
+            columns = ", ".join(f"{key} INTEGER" for key in LIBRARY_PHASES)
+            db.execute(f"CREATE TABLE IF NOT EXISTS library_timing(tool TEXT PRIMARY KEY, id INTEGER, {columns})")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS expire_library_timing AFTER DELETE ON calls
+                        WHEN OLD.tool IN ('fudan_library_seats','fudan_library_book_seat')
+                        BEGIN DELETE FROM library_timing WHERE tool=OLD.tool AND id=OLD.id; END""")
+            values = (event[0], row_id, *(phases_ms.get(key) for key in LIBRARY_PHASES))
+            marks = ",".join("?" for _ in values)
+            db.execute(f"INSERT OR REPLACE INTO library_timing VALUES({marks})", values)
         if row_id % 64 == 1:
             db.execute("DELETE FROM calls WHERE at < ?", (cutoff(30),))
 
@@ -139,10 +167,14 @@ def history(root, days=None):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
         if days is None:
             return _summary(db, cutoff(30))
-        has_wall = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='network_wall'").fetchone()
-        elapsed = "(SELECT ms FROM network_wall WHERE id=calls.id)" if has_wall else "NULL"
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        elapsed = "(SELECT ms FROM network_wall WHERE id=calls.id)" if "network_wall" in tables else "NULL"
+        phases = {}
+        if "library_timing" in tables:
+            for name, ident, *times in db.execute("SELECT * FROM library_timing"):
+                phases[name, ident] = {k: v for k, v in zip(LIBRARY_PHASES, times) if v is not None}
         for row in db.execute(f"""SELECT tool,at,status,ms,queue,bytes,mode,launches,requests,network,login,
-                                CASE WHEN requests<=1 THEN network ELSE {elapsed} END
+                                CASE WHEN requests<=1 THEN network ELSE {elapsed} END, id
                                 FROM calls WHERE at>=? ORDER BY id DESC""", (cutoff(days or 30),)):
             rows[row[0]].append(row)
     result = {}
@@ -164,6 +196,8 @@ def history(root, days=None):
                                          network_ms=event[9], login_ms=event[10])
                 if event[11] is not None:
                     info["last_live"]["network_wall_ms"] = event[11]
+                if (name, event[12]) in phases:
+                    info["last_live"]["phases_ms"] = phases[name, event[12]]
                 info["login_calls"] = sum(r[10] > 0 for r in live)
             info.update(_timing_groups(live))
             hits = sum(r[6] in ("cache","shared_cache") for r in events)
