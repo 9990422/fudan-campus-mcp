@@ -455,6 +455,18 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expired.status, "request_failed")
         self.assertNotIn("结果未知", expired.message)
 
+    async def test_published_reply_stays_ok_when_marker_cleanup_fails(self):
+        body = json.dumps({"id": 888, "hole_id": 32, "content": "fixture", "time_created": "t"})
+        response = AsyncMock(status=201, text=AsyncMock(return_value=body))
+        unlink = Path.unlink
+        def guarded(path, *args, **kwargs):
+            if path.name == "uis-manual-login-required":
+                raise PermissionError("locked")
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, "unlink", guarded):
+            result = await self._reply(response)
+        self.assertEqual((result.status, result.items[0].floor_id), ("ok", 888))
+
     async def test_published_reply_stays_ok_when_cookies_cannot_be_saved(self):
         body = json.dumps({"id": 888, "hole_id": 32, "content": "虚构回复", "time_created": "t"})
         published = AsyncMock(status=200, text=AsyncMock(return_value=body))

@@ -143,10 +143,11 @@ class GrabScheduleTest(unittest.TestCase):
                 saved = grab.overview(task.id).tasks[0]
                 self.assertEqual(saved.status, "failed")
                 self.assertIn("未提交预约", saved.reason)
-                self.assertIn(str(crash), saved.reason)
+                self.assertIn(type(crash).__name__, saved.reason)
+                self.assertNotIn(str(crash), saved.reason)
 
     def test_clear_history_forgets_finished_tasks_and_their_phones(self):
-        self.assertEqual(grab.clear_history(), 0)
+        self.assertEqual(grab.clear_history(), (0, 0))
         self.assertFalse(grab.root_dir().exists())      # 没用过抢场就不必建库
 
         moment = grab.now()
@@ -157,9 +158,10 @@ class GrabScheduleTest(unittest.TestCase):
                     ("g-stuck", "13900000003", "running", -30), ("g-next", "13900000004", "scheduled", 30))]
         grab.root_dir().mkdir()
         grab._store().write_text(json.dumps([row.model_dump() for row in rows]))
-        self.assertEqual(grab.clear_history(), 1)
+        self.assertEqual(grab.clear_history(), (1, 1))
 
-        self.assertEqual([task.id for task in grab.load_tasks()], ["g-next"])
+        self.assertEqual([(task.id, task.status) for task in grab.load_tasks()],
+                         [("g-stuck", "interrupted"), ("g-next", "scheduled")])
         self.assertFalse(grab._store().exists())
         left = b"".join(path.read_bytes() for path in grab.root_dir().iterdir())
         for phone in (b"13900000001", b"13900000002", b"13900000003"):

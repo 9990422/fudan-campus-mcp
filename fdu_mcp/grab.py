@@ -39,6 +39,9 @@ from .parsers import SourceError
 
 OPEN_AT = (7, 0, 0)                 # 每天 07:00 放号
 RELEASE_DAYS_AHEAD = 2              # 07:00 放的是「今天 + 2 天」的号
+PREWARM_SECONDS = 210
+SCAN_EARLY_SECONDS = 900
+SCAN_LATE_SECONDS = 120
 CLOCK_SOURCES = ("https://www.baidu.com/", "https://www.qq.com/", "https://www.aliyun.com/")
 
 BURST_SECONDS = 12                  # 已废弃，保留常量避免旧配置引用报错
@@ -249,23 +252,28 @@ def update_task(task_id: str, **changes) -> Task | None:
     return None
 
 
-def clear_history() -> int:
-    """Forget finished tasks and their phone numbers. Returns how many unfinished tasks were kept."""
+def clear_history() -> tuple[int, int]:
+    """Return active and unconfirmed counts. Keep the keys needed for order reconciliation."""
     if not root_dir().exists():
-        return 0
+        return 0, 0
     recover()
     with _store_lock() as db:
         db.execute("""DELETE FROM tasks WHERE json_extract(payload,'$.status')
-                      NOT IN ('scheduled','running','preparing')""")
+                      NOT IN ('scheduled','running','preparing','unknown','interrupted')""")
         db.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM tasks)")
-        kept = db.execute("SELECT count(*) FROM tasks").fetchone()[0]
+        kept = load_tasks()
+        pending = [task for task in kept if task.status in {"unknown", "interrupted"}]
+        for task in pending:
+            task.phone = task.booking = ""
+            task.reason = "待核对学校预约记录，未重新提交。"
+        save_tasks(pending)
         _store().unlink(missing_ok=True)
     try:
         with contextlib.closing(sqlite3.connect(root_dir() / "tasks.sqlite3", timeout=3)) as db:
             db.execute("VACUUM")        # 不整理的话，删掉的手机号还留在文件的空闲页里
     except sqlite3.Error as exc:
         raise SourceError("request_failed", "抢场任务已删除，但任务库文件没有整理完，请稍后重试。") from exc
-    return kept
+    return len(kept) - len(pending), len(pending)
 
 
 # --------------------------------------------------------------------------- 时间
@@ -320,28 +328,30 @@ def resolve_day(text: str, moment: datetime) -> tuple[date, datetime]:
 # --------------------------------------------------------------------------- 执行器
 
 
-def _heartbeat() -> Path:
-    return root_dir() / "last-due-run"
+def _scan_table(db):
+    # A single local row. The previous release can still read tasks and events.
+    db.execute("""CREATE TABLE IF NOT EXISTS grab_scan(
+        id INTEGER PRIMARY KEY CHECK(id=1), release TEXT NOT NULL, seen INTEGER NOT NULL)""")
 
 
-def note_executor(moment: datetime) -> None:
-    """Record that something started --due around a release. A run at any other hour is not a timer."""
-    release = datetime(moment.year, moment.month, moment.day, *OPEN_AT, tzinfo=SHANGHAI)
-    if timedelta(seconds=-900) <= moment - release <= timedelta(seconds=120):
-        with contextlib.suppress(OSError):  # 记不下来也不能耽误抢场
-            _heartbeat().write_text(_stamp(moment), encoding="ascii")
+def _scan_due() -> list[Task]:
+    """Commit the snapshot boundary before releasing the same lock used by schedule."""
+    with _store_lock() as db:
+        moment = now()
+        release = datetime(moment.year, moment.month, moment.day, *OPEN_AT, tzinfo=SHANGHAI)
+        tasks = due_tasks(at=moment.timestamp())
+        if -SCAN_EARLY_SECONDS <= (moment - release).total_seconds() <= SCAN_LATE_SECONDS:
+            _scan_table(db)
+            db.execute("INSERT OR REPLACE INTO grab_scan VALUES(1,?,?)",
+                       (_stamp(release), int(moment.timestamp())))
+        return tasks
 
 
-def executor_warning(moment: datetime) -> str:
-    """This process never submits a scheduled booking, so say when nothing else will either."""
-    try:
-        seen = datetime.fromisoformat(_heartbeat().read_text(encoding="ascii"))
-        if timedelta(0) <= moment - seen <= timedelta(hours=26):
-            return ""
-    except (OSError, ValueError, TypeError):
-        pass
-    return ("注意：最近一天没有检测到定时执行器运行，到点不会自动开抢。"
-            "请先按 deploy/venue.md「定时抢场」配置系统定时任务；刚配置好、还没到过 06:56 的可以忽略。")
+def executor_warning(moment: datetime, scan) -> str:
+    if scan and 0 <= moment.timestamp() - scan[1] <= 26 * 3600:
+        return ""
+    return ("注意：最近 26 小时没有检测到定时执行器扫描记录，请核对系统定时任务。"
+            "首次安装或升级后尚未运行时也会出现此提示。参见 deploy/venue.md「定时抢场」。")
 
 
 # --------------------------------------------------------------------------- 登记
@@ -374,7 +384,7 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
     except SourceError as error:
         return Plan(status="invalid_input", message=str(error))
 
-    if fire <= moment + timedelta(seconds=210):
+    if fire <= moment + timedelta(seconds=PREWARM_SECONDS):
         return Plan(status="invalid_input", day=target.isoformat(), fire_at=_stamp(fire),
                     message=(f"{target.isoformat()} 已进入或错过定时调度窗口，放号时刻为（{_stamp(fire)}）。"
                              f"07:00 放的是 T+{RELEASE_DAYS_AHEAD} 的号；"
@@ -390,17 +400,37 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
         times=slots,
         phone=phone,
         fire_at=_stamp(fire),
-        prewarm_at=_stamp(fire - timedelta(seconds=210)),
+        prewarm_at=_stamp(fire - timedelta(seconds=PREWARM_SECONDS)),
         created_at=_stamp(moment),
         updated_at=_stamp(moment),
     )
-    with _store_lock():
+    with _store_lock() as db:
+        # The clock may cross the cutoff while waiting for another writer.
+        # An early scanner (e.g. launchd) may already have finished this batch.
+        moment = now()
+        _scan_table(db)
+        scan = db.execute("SELECT release,seen FROM grab_scan WHERE id=1").fetchone()
+        if fire <= moment + timedelta(seconds=PREWARM_SECONDS) or (scan and scan[0] == task.fire_at):
+            return Plan(status="invalid_input", day=task.day, fire_at=task.fire_at,
+                        message="本批登记已截止或执行器已完成扫描，未新增任务。请先查任务状态。")
+        warning = executor_warning(moment, scan)
         tasks = load_tasks()
         for item in tasks:
             if item.day != task.day or item.status not in {"scheduled","running","preparing","booked","unknown","interrupted"}:
                 continue
             if item.venue_name.split() == task.venue_name.split() and item.times == slots:
-                warning = executor_warning(moment) if item.status == "scheduled" else ""
+                if item.status == "scheduled":
+                    if not item.phone.strip():
+                        item.phone = phone
+                        item.updated_at = _stamp(moment)
+                        save_tasks(tasks)
+                        return Plan(status="ok", task_id=item.id, day=item.day, fire_at=item.fire_at,
+                                    prewarm_at=item.prewarm_at, message=f"已为原任务补填手机号，未重复登记。{warning}")
+                    if item.phone != phone:
+                        return Plan(status="invalid_input", task_id=item.id, day=item.day, fire_at=item.fire_at,
+                                    message="已有任务的手机号不同，未覆盖。如需更换，请先撤销原任务再登记。")
+                else:
+                    warning = ""
                 return Plan(status="ok", task_id=item.id, day=item.day, fire_at=item.fire_at,
                             message=f"已有相同任务（{item.status}），未重复登记。{warning}")
             if any(a[:5] < b[6:] and b[:5] < a[6:] for a in item.times for b in slots):
@@ -411,7 +441,7 @@ def schedule(day: str, venue_name: str, times: list[str], phone: str = "") -> Pl
     return Plan(status="ok", task_id=task.id, day=task.day, fire_at=task.fire_at,
                 prewarm_at=task.prewarm_at,
                 message=f"已排 {task.fire_at} 开抢 {task.day} {task.venue_name} "
-                        f"{'、'.join(task.times)}。{executor_warning(moment)}")
+                        f"{'、'.join(task.times)}。{warning}")
 
 
 @contextlib.contextmanager
@@ -466,7 +496,7 @@ def overview(task_id: str | None = None, keep: int = 10) -> Overview:
 
 def missed_note(tasks: list[Task]) -> str:
     """Reading never rewrites a task, so an unclaimed one still says scheduled after its release."""
-    latest = now() - timedelta(seconds=120)
+    latest = now() - timedelta(seconds=SCAN_LATE_SECONDS)
     missed = [task.id for task in tasks if task.status == "scheduled" and task.fire_at
               and datetime.fromisoformat(task.fire_at) < latest]
     if not missed:
@@ -929,18 +959,24 @@ async def _run_prepared(page, prep: _Prepared, lead: float, lead_rtt: float,
 async def execute(tasks: list[Task], dry: bool = False) -> None:
     # Both --due and --task are only suggestions until the store grants a claim.
     claimed = await asyncio.to_thread(claim_tasks, {task.id for task in tasks})
+    valid = []
     for task in claimed:
-        if not task.phone:              # 旧版本登记时可以不填手机号
+        if not re.fullmatch(r"[0-9]{6,20}", task.phone):
             update_task(task.id, status="failed",
-                        reason="任务没有手机号，学校预约表单必填；未提交预约，请重新登记。")
-    claimed = [task for task in claimed if task.phone]
+                        reason="任务缺少有效手机号；未提交预约，请核对后重新登记。")
+        else:
+            valid.append(task)
+    claimed = valid
     if not claimed:
         return
     claimed.sort(key=lambda task: task.fire_at)
     token = _batch_limit.set(asyncio.Event())
+    stage = "校时"
     try:
         offset = clock_offset()
+        stage = "获取浏览器配置锁"
         with _profile() as root:
+            stage = "场馆会话启动"
             await _execute(root, claimed, offset, dry)
     except SourceError as error:
         # Only this worker's claims may be failed. Terminal results are immutable.
@@ -948,12 +984,21 @@ async def execute(tasks: list[Task], dry: bool = False) -> None:
             update_task(task.id, status="failed", reason=f"浏览器不可用：{error}")
         raise
     except Exception as error:
-        # _dispatch keeps per-task errors to itself, so this one came before any submission.
-        LOG.exception("抢场进程启动失败")
-        detail = f"{type(error).__name__}: {error}".splitlines()[0][:160]
-        for task in claimed:
-            update_task(task.id, status="failed", reason=f"抢场进程启动失败，未提交预约。{detail}")
-        raise SourceError("request_failed", detail) from error
+        detail = f"{stage}异常（{type(error).__name__}）"
+        LOG.error("%s", detail)
+        ids = {task.id for task in claimed}
+        with _store_lock():
+            rows = load_tasks()
+            for task in rows:
+                if task.id not in ids or task.status not in {"running", "preparing"}:
+                    continue
+                if task.status == "preparing":
+                    task.status, task.reason = "interrupted", "执行中断，请核对学校订单，未重试。"
+                else:
+                    task.status, task.reason = "failed", f"{detail}，未提交预约。"
+                task.updated_at = _stamp(now())
+            save_tasks(rows)
+        raise SourceError("request_failed", detail) from None
     finally:
         _batch_limit.reset(token)
 
@@ -1037,8 +1082,8 @@ async def _dispatch(page, tasks, venues, offset, dry, lead_rtt, calendars=None):
                         reason=f"{type(result).__name__}: {result}")
 
 
-def due_tasks(lead: float = 900.0, late: float = 120.0) -> list[Task]:
-    moment = time.time()
+def due_tasks(lead: float = SCAN_EARLY_SECONDS, late: float = SCAN_LATE_SECONDS, *, at=None) -> list[Task]:
+    moment = time.time() if at is None else at
     picked = []
     for task in load_tasks():
         if task.status != "scheduled" or not task.fire_at:
@@ -1107,10 +1152,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     recover()
-    if args.due and not args.dry:
-        note_executor(now())
-    tasks = ([task for task in load_tasks() if task.id == args.task]
-             if args.task else due_tasks())
+    if args.task:
+        tasks = [task for task in load_tasks() if task.id == args.task]
+    elif args.dry:
+        tasks = due_tasks()
+    else:
+        tasks = _scan_due()
     if not tasks:
         print("没有到点的预约任务。")
         return 0

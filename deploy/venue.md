@@ -78,9 +78,11 @@ uv run --no-sync python -m fdu_mcp venue-check --day 2026-12-08
 .venv/bin/python -m fdu_mcp.grab --due
 ```
 
-它等到 07:00 才提交，跑完就退出，没有到点的任务时直接退出。06:45 至 07:02 之间启动都有效。配置前先完成上面的 `login --venue`，并让定时任务使用登录时的那个系统账户。到点时电脑要开机、没有休眠且能联网。
+执行端按 07:00 放号时刻预热和提交，完成后退出。06:45 至 07:02 是可选取本批任务的扫描范围。模板给进程的总时限为 10 分钟，启动过早可能在放号前被终止，请沿用模板的启动时间。配置前先完成上面的 `login --venue`，定时任务与登录应使用同一系统账户。运行时电脑须开机、没有休眠且能联网。
 
-最近一天没有检测到定时执行时，登记结果会提示「到点不会自动开抢」。放号时刻已过而任务仍是 `scheduled`，同样说明定时任务没有运行。
+登记必须在北京时间 06:56:30 和本批执行器扫描这两个时刻中较早的一个之前完成。macOS 模板按分钟调度，建议 06:56 前登记。扫描与登记通过同一个 SQLite 写锁确定先后。已有待执行任务缺手机号时，截止前可用完全相同的场馆、日期、候选时段和顺序补填号码。修改已有非空号码请先撤销再登记。
+
+最近 26 小时未检测到扫描记录时，请核对定时器。首次安装、升级后尚未运行也会出现提示。记录只说明执行端启动并扫描过，不能保证登录有效或预约成功。超过放号窗口仍为 `scheduled` 时，请检查定时任务和运行日志。执行 `clear-session --yes` 后若有待执行任务，须在下次抢场前重新登录场馆。
 
 ### Linux（systemd）
 
@@ -93,7 +95,7 @@ sudo systemctl enable --now fudan-grab.timer
 systemctl list-timers fudan-grab.timer
 ```
 
-用 `journalctl -u fudan-grab.service` 看运行记录，用 `sudo systemctl disable --now fudan-grab.timer` 停用。
+以上安装命令适合新装。已有同名单元时请先用 `systemctl cat fudan-grab.service fudan-grab.timer` 对照运行用户、目录、启动时间和资源优先级，保留适用的本机配置。用 `journalctl -u fudan-grab.service` 看运行记录，用 `sudo systemctl disable --now fudan-grab.timer` 停用。
 
 ### Windows（任务计划程序）
 

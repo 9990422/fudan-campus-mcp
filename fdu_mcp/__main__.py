@@ -802,9 +802,13 @@ def main():
             with b.profile_lock() as root:
                 b.clear_browser(root)
                 print("已清除专用浏览器和各模块的登录会话。")
-                kept = grab.clear_history()
-            print(f"已清除历史抢场任务。还有 {kept} 个未执行的任务保留（含手机号），不需要时请先撤销再清除。"
-                  if kept else "已清除抢场任务记录。")
+                active, pending = grab.clear_history()
+            print("已清除已结束的抢场任务。")
+            if active:
+                print(f"还有 {active} 个待执行或执行中的任务保留（含手机号）。"
+                      "请在下次抢场前重新执行 login --venue；不再需要的待执行任务请先撤销。")
+            if pending:
+                print(f"另保留 {pending} 条待核对记录，已移除手机号。请查询学校预约记录，勿重复提交。")
         elif args.command in {"store-login", "forget-login", "store-otp", "forget-otp"}:
             if sys.platform != "win32":
                 os.umask(0o077)

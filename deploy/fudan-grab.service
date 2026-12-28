@@ -5,6 +5,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+Nice=5
 User=fdu-mcp
 WorkingDirectory=/opt/fudan-course-mcp
 ExecStart=/opt/fudan-course-mcp/.venv/bin/python -m fdu_mcp.grab --due

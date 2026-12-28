@@ -71,12 +71,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 entry.main()
             return output.getvalue()
 
-        self.assertIn("还有 1 个未执行的任务保留", clear())
+        output = clear()
+        self.assertIn("还有 1 个待执行", output)
+        self.assertIn("login --venue", output)
         self.assertFalse(token.exists())
         self.assertFalse((self.root / "chromium").exists())
         self.assertEqual([task.id for task in grab.load_tasks()], ["scheduled"])
         self.assertEqual(grab.cancel("scheduled").status, "ok")
-        self.assertIn("已清除抢场任务记录", clear())
+        self.assertIn("已清除已结束的抢场任务", clear())
         self.assertEqual(grab.load_tasks(), [])
 
     @unittest.skipUnless(sys.platform == "linux", "Linux profile")

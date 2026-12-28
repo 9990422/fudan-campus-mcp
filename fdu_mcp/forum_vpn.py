@@ -228,10 +228,11 @@ async def with_vpn(context, root, url, **kwargs):
                 raise SourceError("request_failed", REPLY_UNKNOWN) from None
             raise
 
-    return await using_vpn(context, root, send, allow_direct=not post)
+    return await using_vpn(context, root, send, allow_direct=not post,
+                           publishing=bool(post and not url.startswith(AUTH)))
 
 
-async def using_vpn(context, root, load, *, allow_direct=False):
+async def using_vpn(context, root, load, *, allow_direct=False, publishing=False):
     try:
         response = await load()
     except SourceError as error:
@@ -244,7 +245,12 @@ async def using_vpn(context, root, load, *, allow_direct=False):
         async with VPN_AUTO_LOCK:
             await sign_in_vpn(context, root)
             response = await load()
-    token_file(root).with_name("uis-manual-login-required").unlink(missing_ok=True)
+    try:
+        token_file(root).with_name("uis-manual-login-required").unlink(missing_ok=True)
+    except OSError:
+        # The gateway has already answered. A local cleanup failure cannot undo a reply.
+        if not publishing:
+            raise
     return response
 
 
