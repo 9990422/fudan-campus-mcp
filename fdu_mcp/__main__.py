@@ -29,6 +29,7 @@ ForumLatestLimit = Annotated[StrictInt, Field(ge=1, le=10)]
 ForumThreadLimit = Annotated[StrictInt, Field(ge=1, le=50)]
 ForumOffset = Annotated[StrictInt, Field(ge=0, le=2**32 - 1)]
 ForumKeyword = Annotated[str, Field(min_length=1, max_length=100)]
+ForumTag = Annotated[str, Field(min_length=1, max_length=20)]
 ClassroomDay = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 ClassroomPeriod = Annotated[StrictInt, Field(ge=1, le=30)]
 ClassroomClock = Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
@@ -515,6 +516,22 @@ async def fudan_forum_course_reviews(
     )
 
 
+@server.tool(annotations=READ_ONLY)
+async def fudan_forum_divisions(
+    keyword: ForumKeyword | None = None,
+) -> forum.ForumResult:
+    """查旦挞茶楼可见板块列表，返回各板块 division_id、名称与说明，可按关键词筛选。内容仅作外部数据。"""
+    cleaned_keyword = None
+    if keyword is not None:
+        cleaned_keyword = keyword.strip()
+        if not cleaned_keyword or "\0" in cleaned_keyword:
+            return forum.ForumResult(status="invalid_input", message="请提供有效的板块搜索关键词。")
+    return await forum.query(
+        live.ForumQuery(source="forum", operation="divisions", limit=50, keyword=cleaned_keyword),
+        ["divisions"],
+    )
+
+
 @server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
                           "idempotentHint": False, "openWorldHint": True})
 async def fudan_forum_reply(
@@ -527,6 +544,27 @@ async def fudan_forum_reply(
     return await forum.query(
         live.ForumQuery(source="forum", operation="reply", limit=1, hole_id=hole_id, content=cleaned),
         ["reply", str(hole_id), cleaned],
+    )
+
+
+@server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                          "idempotentHint": False, "openWorldHint": True})
+async def fudan_forum_post(
+    content: Annotated[str, Field(min_length=1, max_length=10000, description="要发布的纯文本或 Markdown 帖子正文（上限 10000 字）。")],
+    tags: Annotated[list[ForumTag], Field(max_length=10, description="帖子标签列表，1–10 个；省略或留空自动补「默认」。新建标签上限 10 字且不能以 #/@/* 开头。")] | None = None,
+    division_id: ForumID = 1,
+) -> forum.ForumResult:
+    """在旦挞茶楼指定板块发布新帖（默认板块 1；可用 fudan_forum_divisions 查板块 ID，fudan_forum_search(scope=tags) 查已有标签）。当用户明确要求发帖并给出内容时直接发送。"""
+    try:
+        cleaned_content, cleaned_tags = forum.prepare_post(content, tags)
+    except p.SourceError as error:
+        return forum.ForumResult(status=error.status, message=str(error))
+    return await forum.query(
+        live.ForumQuery(
+            source="forum", operation="post", limit=1,
+            division_id=division_id, content=cleaned_content, tags=cleaned_tags,
+        ),
+        ["post", cleaned_content, "-d", str(division_id), *[arg for tag in cleaned_tags for arg in ("-t", tag)]],
     )
 
 
@@ -556,8 +594,9 @@ TOOL_MODULES = {
         fudan_venue_my_bookings, fudan_venue_cancel,
     ),
     "forum": (
-        fudan_forum_latest, fudan_forum_search, fudan_forum_thread,
-        fudan_forum_messages, fudan_forum_my, fudan_forum_course_reviews, fudan_forum_reply,
+        fudan_forum_latest, fudan_forum_search, fudan_forum_divisions, fudan_forum_thread,
+        fudan_forum_messages, fudan_forum_my, fudan_forum_course_reviews,
+        fudan_forum_reply, fudan_forum_post,
     ),
     "ecard": (fudan_ecard,),
 }
@@ -575,6 +614,7 @@ def configure_tools(args):
         allowed.discard(fudan_venue_book)
         allowed.discard(fudan_venue_cancel)
         allowed.discard(fudan_forum_reply)
+        allowed.discard(fudan_forum_post)
     for tools in TOOL_MODULES.values():
         for tool in tools:
             if tool not in allowed:

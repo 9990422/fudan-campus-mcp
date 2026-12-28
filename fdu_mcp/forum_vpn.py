@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
 
 from . import browser, campus_gateway, credentials, http_session, performance, runtime, webvpn_cas
 from .parsers import SourceError, TZ
@@ -19,7 +19,36 @@ AUTH = campus_gateway.FORUM_AUTH
 MISSING_VPN = webvpn_cas.MANUAL
 MISSING_FORUM = "需要登录旦挞茶楼。请在 RN 专用浏览器的登录终端输入 forum。"
 REPLY_UNKNOWN = "回复结果未知，请检查原帖，不要自动重发。"
+POST_UNKNOWN = "发帖结果未知，请检查「我发的洞」，不要自动重发。"
 VPN_AUTO_LOCK = asyncio.Lock()
+
+
+def publish_unknown(url: str) -> str:
+    if campus_gateway.DIVISION_HOLES_PATH.fullmatch(urlsplit(url).path):
+        return POST_UNKNOWN
+    return REPLY_UNKNOWN
+
+
+async def _error_detail(response) -> str | None:
+    try:
+        body = await response.text()
+    except Exception:
+        return None
+    if not isinstance(body, str) or not body.lstrip().startswith("{"):
+        return None
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw = parsed.get("message")
+    if not isinstance(raw, str):
+        return None
+    text = " ".join(raw.split())
+    if not text or "\0" in text:
+        return None
+    return text[:120]
 
 
 class BrowserRequired(Exception):
@@ -72,8 +101,14 @@ async def request_json(context, url, *, token=None, data=None, post=False):
         if not post and response.status in (400, 422) and re.search(r"/holes/\d+/floors\?", url):
             raise PageRejected("request_failed", f"茶楼楼层分页请求失败（HTTP {response.status}）。")
         if response.status not in (200, 201):
-            failure = Unclear if response.status >= 500 else SourceError
-            raise failure("request_failed", f"茶楼 WebVPN 请求失败（HTTP {response.status}）。")
+            if response.status >= 500:
+                raise Unclear("request_failed", f"茶楼 WebVPN 请求失败（HTTP {response.status}）。")
+            detail = None if url.startswith(AUTH) else await _error_detail(response)
+            message = (
+                f"茶楼 WebVPN 请求失败（HTTP {response.status}）：{detail}"
+                if detail else f"茶楼 WebVPN 请求失败（HTTP {response.status}）。"
+            )
+            raise SourceError("request_failed", message)
         body = await response.text()
         if body.lstrip().startswith("<") and browser.auth_html(body):
             raise SourceError("login_required", MISSING_VPN)
@@ -223,9 +258,9 @@ async def with_vpn(context, root, url, **kwargs):
         try:
             return await request_json(context, url, **kwargs)
         except (Unclear, browser.BrowserError, OSError, TimeoutError):
-            # Signing in and refreshing also post, but only a reply publishes anything.
+            # Signing in and refreshing also post, but only replies and new holes publish anything.
             if post and not url.startswith(AUTH):
-                raise SourceError("request_failed", REPLY_UNKNOWN) from None
+                raise SourceError("request_failed", publish_unknown(url)) from None
             raise
 
     return await using_vpn(context, root, send, allow_direct=not post,

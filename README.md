@@ -19,6 +19,12 @@
 
 本分支由 [Ykuang771](https://github.com/Ykuang771) 基于 [Lucasuiii 的原项目](https://github.com/Lucasuiii/fudan-campus-mcp) 维护，保留 MIT 许可证和原作者署名。服务器同时承担网络出口和校园 MCP。MCP 按需查询学校服务，不需要为提速运行后台轮询，也不需要单独的数据库服务。本文档不包含私人连接参数。
 
+### 0.2.45 · 2026-12-28
+
+新增旦挞茶楼直接发新帖（`fudan_forum_post`）与可见板块查询（`fudan_forum_divisions`），总工具数增至 43 项。发帖支持指定板块 `division_id`（默认 `1`）与 1–10 个标签（留空沿用 DanXi 默认自动补「默认」，自动去空格和大小写不敏感去重）；若提交了本地缓存外的新标签，自动失效标签目录缓存。沿用写入防重发保护，结果不明时提示核对「我发的洞」而不自动重发，4xx 明确拒绝时透传服务端精简原因；`--read-only` 模式下自动排除发帖工具。更新后请在 ChatGPT 连接器中点击 **Refresh Tools**。
+
+回退点为 [v0.2.44](https://github.com/Ykuang771/fudan-campus-mcp/tree/v0.2.44)。
+
 ### 0.2.44 · 2026-12-28
 
 定时抢场默认复用手机号。升级后历史任务只有一个有效号码时可直接省略 phone。没有号码或存在多个不同号码时请先指定一次。成功登记新任务或补齐旧任务缺号后保存默认值，换号不影响其他已登记任务。取消任务不清除默认号码，清除会话会清除默认号码。号码只保存在本机专用任务库，不随工具结果返回。更新后请点击 Refresh Tools，直接预约接口不变。
@@ -367,17 +373,17 @@ DDL 查询遇到日历明确提示登录失效或限流时，不再向每门课�
 
 ## ✨ 功能概览与工具清单
 
-服务端共提供 **41 项工具**，划分为 `academic`、`campus`、`ecard`、`forum` 四个模块，支持按需加载和只读隔离。
+服务端共提供 **43 项工具**，划分为 `academic`、`campus`、`ecard`、`forum` 四个模块，支持按需加载和只读隔离。
 
 | 模块 | 工具数 | 核心能力 | 登录 / 前提 | 默认读写属性 |
 | :--- | :---: | :--- | :--- | :--- |
 | **`academic`** | 18 | 日程与待办汇总、周课表、个人考试与公开排考、个人成绩与 GPA、培养方案完成情况、教务处与全校 42 个部门/院系官网通知、开课与教学大纲、eLearning 课程/动态/作业/公告/课件 | 复旦 UIS（教务处及全校 42 个部门/院系通知均无需登录） | 全部只读 |
 | **`campus`** | 14 | 在线课表空教室、图书馆实时在馆人数/空座/预约、体育场馆可约查询/预约/取消、食堂实时人数、宿舍剩余电量与用电/充值记录、校区间校车时刻表、定时预约 | 图书馆在馆人数免登录；空教室需校园网或 WebVPN；其余需 UIS 会话 | 9 只读 + 5 写入（预约与取消均需明确授权） |
 | **`ecard`** | 1 | 复旦校园一卡通实时余额、消费/充值/退款流水查询与消费趋势汇总 | 复旦 UIS（需显式加 `--ecard` 或 `--module ecard`） | 全部只读 |
-| **`forum`** | 7 | 旦挞茶楼最新帖/搜正文/搜标签/读洞、个人未读回复消息、收藏/关注/本人发帖与回复、旦挞课评检索与评价读取、指定洞号回复 | 复旦 WebVPN + 旦挞茶楼账号（需设 `FDU_FORUM_CONNECTION=webvpn`）或本地 `danta` CLI | 6 只读 + 1 写入 |
+| **`forum`** | 9 | 旦挞茶楼板块列表/最新帖/搜正文/搜标签/读洞、个人未读回复消息、收藏/关注/本人发帖与回复、旦挞课评检索与评价读取、指定洞号回复、带标签发新帖 | 复旦 WebVPN + 旦挞茶楼账号（需设 `FDU_FORUM_CONNECTION=webvpn`）或本地 `danta` CLI | 7 只读 + 2 写入 |
 
 <details>
-<summary><strong>点击展开全部 41 项工具明细（含参数与数据源说明）</strong></summary>
+<summary><strong>点击展开全部 43 项工具明细（含参数与数据源说明）</strong></summary>
 
 ### 1. 教务与日程（`academic` 模块 · 13 项）
 
@@ -429,17 +435,19 @@ DDL 查询遇到日历明确提示登录失效或限流时，不再向每门课�
 | :--- | :--- | :---: | :--- |
 | `fudan_ecard` | `action` (`balance`/`transactions`/`summary`), `start_day`, `end_day`, `page`, `pages`, `group_by`, `top_merchants` | 只读 | 查实时余额与卡状态（`balance`）、消费/充值/退款流水（`transactions`，默认近 30 天）或按月/日消费趋势与常消费商户汇总（`summary`，默认近 90 天） |
 
-### 5. 旦挞茶楼与课评（`forum` 模块 · 7 项）
+### 5. 旦挞茶楼与课评（`forum` 模块 · 9 项）
 
 | 工具名 | 核心参数 | 属性 | 数据源与说明 |
 | :--- | :--- | :---: | :--- |
 | `fudan_forum_latest` | `division_id`（默认 1）, `limit`（默认 5，上限 10）, `tag`（可选） | 只读 | 旦挞茶楼按最近回复活动排序读取最新帖子，支持按精确标签筛选并展示帖子标签 |
 | `fudan_forum_search` | `keyword`, `limit`（默认 5，上限 20）, `scope` (`content`/`tags`) | 只读 | 旦挞茶楼搜正文或搜标签（`scope=tags` 按关键词检索标签名与热度） |
+| `fudan_forum_divisions` | `keyword`（可选） | 只读 | 读取旦挞茶楼当前可见板块列表（`division_id`、板块名称与说明），支持按关键词筛选 |
 | `fudan_forum_thread` | `hole_id`, `limit`（默认 30，上限 50）, `offset` | 只读 | 旦挞茶楼单洞楼层分页读取（自动合并后端分页；首楼上限 20000 字，其余楼层节选上限 2000 字） |
 | `fudan_forum_messages` | `unread_only`（默认 `true`）, `limit`（默认 20，上限 50） | 只读 | 读取旦挞茶楼个人通知消息（默认未读），返回关联洞号与楼层摘要 |
 | `fudan_forum_my` | `kind` (`favorites`/`subscriptions`/`holes`/`floors`), `limit`（默认 10，上限 50）, `offset` | 只读 | 查看个人茶楼收藏（`favorites`）、关注订阅（`subscriptions`）、我发的洞（`holes`）与我发的回复（`floors`） |
 | `fudan_forum_course_reviews` | `keyword` / `group_id` / `course_id`, `limit`（默认 10，上限 20） | 只读 | 查询旦挞课评（`danke.fduhole.com`），支持关键词检索课程（带 6 小时精简缓存）与查看往届评分和评价正文 |
 | `fudan_forum_reply` | `hole_id`, `content` | **写入** | 向指定茶楼洞号发送纯文本回复 |
+| `fudan_forum_post` | `content`, `tags`（可选，1–10 个）, `division_id`（默认 1） | **写入** | 在旦挞茶楼指定板块发布新帖；支持带标签（留空自动补「默认」），不确定结果时不自动重发 |
 
 ### 6. 场馆任务与运行状态
 

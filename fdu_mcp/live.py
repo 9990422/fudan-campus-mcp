@@ -32,7 +32,7 @@ class ForumQuery(BaseModel):
 
     source: Literal["forum"]
     operation: Literal[
-        "latest", "search", "view", "tags", "messages", "reply", "courses",
+        "latest", "search", "view", "tags", "divisions", "messages", "reply", "post", "courses",
         "favorites", "subscriptions", "my_holes", "my_floors",
     ]
     limit: StrictInt = Field(default=10, ge=1, le=50)
@@ -41,6 +41,7 @@ class ForumQuery(BaseModel):
     offset: StrictInt = Field(default=0, ge=0, le=2**32 - 1)
     keyword: str | None = Field(default=None, min_length=1, max_length=100)
     tag: str | None = Field(default=None, min_length=1, max_length=100)
+    tags: list[str] | None = Field(default=None, max_length=10)
     unread_only: bool = True
     content: str | None = Field(default=None, min_length=1, max_length=10000)
     course_id: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -49,8 +50,8 @@ class ForumQuery(BaseModel):
     @model_validator(mode="after")
     def validate_limit(self):
         maximum = {
-            "latest": 10, "search": 20, "tags": 20, "messages": 50,
-            "courses": 20, "reply": 1, "view": 50,
+            "latest": 10, "search": 20, "tags": 20, "divisions": 50, "messages": 50,
+            "courses": 20, "reply": 1, "post": 1, "view": 50,
             "favorites": 50, "subscriptions": 50, "my_holes": 50, "my_floors": 50,
         }[self.operation]
         if self.limit > maximum:

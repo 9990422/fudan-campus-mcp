@@ -24,6 +24,10 @@ class SingleCallTests(IsolatedAsyncioTestCase):
         self.assertIn("week", semesters["properties"])
         self.assertIn("lessons", app.server._catalog["fudan_jw_semesters"].outputSchema["properties"])
         self.assertNotIn("reviews", tools["fudan_forum_messages"].outputSchema["properties"])
+        self.assertIn("divisions", tools["fudan_forum_divisions"].outputSchema["properties"])
+        self.assertNotIn("items", tools["fudan_forum_divisions"].outputSchema["properties"])
+        self.assertIn("items", tools["fudan_forum_post"].outputSchema["properties"])
+        self.assertNotIn("divisions", tools["fudan_forum_post"].outputSchema["properties"])
         self.assertNotIn("AssignmentDetail", tools["fudan_elearning_courses"].outputSchema.get("$defs", {}))
         detail = tools["fudan_elearning_assignment_detail"]
         self.assertIn("assignment_title", detail.inputSchema["properties"])
