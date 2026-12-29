@@ -142,6 +142,15 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         post, = forum.read_posts("latest", [{"id": 33, "division_id": 1}], 10)
         self.assertEqual((post.replies, post.views, post.likes), (None, None, None))
 
+    def test_what_the_reader_did_is_kept_for_floors(self):
+        floor = {"hole_id": 32, "id": 64, "ranking": 1, "content": "虚构", "liked": True, "is_me": False}
+        for operation in ("view", "search", "my_floors"):
+            post, = forum.read_posts(operation, [floor], 10)
+            self.assertEqual((post.liked, post.mine), (True, False))
+        # Unknown when the forum says nothing about it.
+        post, = forum.read_posts("view", [{"hole_id": 32, "id": 64, "content": "虚构"}], 10)
+        self.assertEqual((post.liked, post.mine), (None, None))
+
     async def test_thread_defaults_to_thirty_and_accepts_fifty(self):
         with patch.object(forum, "query", new_callable=AsyncMock) as query:
             await fudan_forum_thread(32)
