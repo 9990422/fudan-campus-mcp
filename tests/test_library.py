@@ -1,8 +1,10 @@
 import sys
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 
@@ -10,6 +12,12 @@ from fdu_mcp import library, live
 from fdu_mcp.parsers import SourceError
 
 DAY = "2042-09-08"
+
+
+class HalfPastNine(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fromisoformat(f"{DAY}T09:30:20+08:00")
 
 
 class LibraryTest(unittest.IsolatedAsyncioTestCase):
@@ -125,6 +133,110 @@ class LibraryTest(unittest.IsolatedAsyncioTestCase):
             result = await library.lookup(None, "fixture", req.model_copy(update={"start_time": "09:01"}))
             submit.assert_not_awaited()
         self.assertEqual(result.status, "unavailable")
+
+    async def test_moved_period_requires_the_confirmed_slot_id_and_is_already_running(self):
+        area = library.Area(id="101", room="示例阅览室")
+        seats = [{"name": "001", "status": 1, "in_label": 1}]
+        cases = (
+            ("09:30", "09:27", "12:00", "2", True),
+            ("09:30", "09:27", "12:00", None, False),
+            ("09:30", "09:27", "12:00", "3", False),
+            ("09:31", "09:27", "12:00", "2", False),
+            ("09:30", "09:30", "12:00", None, True),
+            ("09:30", "09:30", "12:00", "3", False),
+            ("09:30", "09:27", "12:30", "2", False),
+            ("10:00", "10:00", "12:00", None, True),
+        )
+        for shown, start, end, slot_id, booked in cases:
+            with self.subTest(shown=shown, start=start, end=end, slot_id=slot_id):
+                req = live.LibraryQuery(source="library", day=DAY, area_id="101", start_time=start,
+                                        end_time=end, seat="001", slot_id=slot_id, confirm=True)
+                slots = [{"day": DAY, "times": [{"id": 2, "start": f"{shown}:00", "end": "12:00:00", "status": 1}]}]
+                with patch.object(library, "datetime", HalfPastNine), \
+                     patch.object(library, "list_areas", AsyncMock(return_value=[area])), \
+                     patch.object(library, "read_api", AsyncMock(side_effect=[slots, seats])) as api, \
+                     patch.object(library, "submit", AsyncMock(return_value=library.Result(
+                         status="rejected", message="fixture"))) as submit:
+                    result = await library.lookup(None, "fixture", req)
+                self.assertEqual((submit.await_count, result.status), (1, "rejected") if booked else (0, "unavailable"))
+                if booked:
+                    self.assertEqual(api.await_args_list[1].args[3]["startTime"], f"{shown}:00")
+                    self.assertEqual(submit.await_args.args[2].slot_id, "2")
+                else:
+                    self.assertEqual(api.await_count, 1)
+
+    async def test_selection_uses_the_h5_label_for_the_same_segment(self):
+        req = live.LibraryQuery(source="library", day=DAY, area_id="101", start_time="09:29",
+                                end_time="12:00", seat="001", slot_id="2", confirm=True)
+        slot = library.Slot(slot_id="2", starts_at=f"{DAY}T09:29:00+08:00",
+                            ends_at=f"{DAY}T12:00:00+08:00", bookable=True)
+        cases = (
+            ("101", [(2, "09:30", "12:00"), (3, "10:00", "12:00")], True),
+            ("101", [(3, "09:30", "12:00")], False),
+            ("101", [(2, "09:31", "12:00")], False),
+            ("101", [(2, "09:30", "12:30")], False),
+            ("101", [(2, "09:30", "12:00"), (3, "09:30", "12:00")], False),
+            ("102", [(2, "09:30", "12:00")], False),
+        )
+        for area, periods, matches in cases:
+            with self.subTest(area=area, periods=periods), patch.object(library, "datetime", HalfPastNine):
+                times = [{"id": ident, "start": start, "end": end, "status": 1} for ident, start, end in periods]
+                response = Mock(ok=True, status=200, url=library.ORIGIN + library.DATE_PATH,
+                                request=Mock(method="POST", post_data_json={"build_id": area}),
+                                json=AsyncMock(return_value={"code": 1, "data": [{"day": DAY, "times": times}]}))
+
+                async def value():
+                    return response
+
+                @asynccontextmanager
+                async def expect_response(predicate, **kwargs):
+                    self.assertTrue(predicate(response))
+                    yield Mock(value=value())
+
+                page = MagicMock(goto=AsyncMock(), expect_response=expect_response)
+                period = AsyncMock()
+                period.evaluate.return_value = False
+                button = AsyncMock()
+                button.count.return_value = 1
+                button.is_enabled.return_value = True
+                controls = MagicMock()
+                controls.filter.return_value = AsyncMock()
+                page.locator.side_effect = {
+                    ".reg-time": Mock(filter=Mock(return_value=period)),
+                    ".grid-seat .btn": controls,
+                    ".grid-seat .btn.active": controls,
+                    "button.confirm": button,
+                }.__getitem__
+                page.get_by_text.return_value = AsyncMock()
+                with patch.object(library, "_confirm", AsyncMock(return_value=library.Result(
+                        status="ok", message="fixture"))) as confirm:
+                    result = await library.submit(page, req, slot)
+                if matches:
+                    self.assertEqual(result.status, "ok")
+                    confirm.assert_awaited_once_with(page, req, button)
+                    region = page.locator.side_effect(".reg-time")
+                    pattern = region.filter.call_args.kwargs["has_text"]
+                    self.assertIsNotNone(pattern.fullmatch("09:30 - 12:00"))
+                    self.assertIsNone(pattern.fullmatch("10:00 - 12:00"))
+                else:
+                    self.assertEqual(result.status, "unavailable")
+                    confirm.assert_not_awaited()
+                    period.click.assert_not_awaited()
+
+    async def test_refusal_keeps_the_reason_from_the_school(self):
+        req = live.LibraryQuery(source="library", day=DAY, area_id="101", start_time="09:30",
+                                end_time="12:00", seat="001", confirm=True)
+        for payload, message in (({"code": 0, "msg": "您已有预约"}, "学校拒绝了预约：您已有预约"),
+                                 ({"code": 0, "msg": None}, "学校拒绝了预约。请在预约系统查看详情。")):
+            async def value(payload=payload):
+                return Mock(ok=True, json=AsyncMock(return_value=payload))
+
+            @asynccontextmanager
+            async def expect_response(*args, **kwargs):
+                yield Mock(value=value())
+
+            result = await library._confirm(Mock(expect_response=expect_response), req, AsyncMock())
+            self.assertEqual((result.status, result.message), ("rejected", message))
 
     async def test_booking_requires_explicit_scope_and_confirmation_before_io(self):
         req = live.LibraryQuery(source="library", day=DAY, area_id="101", start_time="09:00",

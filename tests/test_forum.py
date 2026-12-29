@@ -189,9 +189,9 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/messages?not_read=true")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/user/favorites?length=5&prefetch_length=0")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/users/subscriptions?length=5&prefetch_length=0")
-        await campus_gateway.fetch(context, campus_gateway.FORUM + "/users/me/holes?size=5&order=time_created")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/users/me/holes?size=5&order=time_created&offset=2026-12-28T13:05:06Z")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/users/me/floors?offset=0&size=5&sort=desc")
-        await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes?division_id=1&tag=高数")
+        await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes?division_id=1&tag=高数&start_time=2026-12-28T13:05:06Z")
         await campus_gateway.fetch(context, campus_gateway.FORUM + "/holes/32/floors", method="POST", data={"content": "ok"})
         await campus_gateway.fetch(
             context, campus_gateway.FORUM + "/divisions/1/holes",
@@ -438,6 +438,56 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
             await forum_vpn.read("/holes/32/floors", {}, data={"content": "x"}, post=True)
         self.assertFalse(runner.await_args.kwargs["retry_on_timeout"])
 
+    async def test_every_list_says_how_to_go_on(self):
+        moments = [f"2026-12-28T13:05:{second:02}.120+00:00" for second in range(59, 19, -1)]
+        created = [moment.replace("2026-12-28", "2026-12-27") for moment in moments]
+        holes = [
+            {"id": 900 - n, "division_id": 1, "time_created": original, "time_updated": updated}
+            for n, (original, updated) in enumerate(zip(created, moments))
+        ]
+        floors = [{"id": 500 - n, "hole_id": 7, "content": "虚构"} for n in range(40)]
+        notes = [{"id": n + 1, "message": "虚构"} for n in range(40)]
+        for call, given, rows, path, sent, hint in (
+            (fudan_forum_latest, {"limit": 10, "before": moments[0]}, holes[:10], "/holes", {"order": "time_updated", "start_time": moments[0]}, f"before={moments[9]}。"),
+            (fudan_forum_latest, {"limit": 10}, holes[:9], "/holes", {"length": 10}, None),
+            (fudan_forum_my, {"kind": "holes", "limit": 30, "before": created[0]}, holes[:10], "/users/me/holes", {"size": 10, "order": "time_created", "offset": created[0]}, f"before={created[9]}。"),
+            (fudan_forum_my, {"kind": "floors", "limit": 20, "offset": 20}, floors[:20], "/users/me/floors", {"offset": 20}, "offset=40。"),
+            (fudan_forum_search, {"keyword": "虚构", "limit": 20, "offset": 40}, floors[:20], "/floors/search", {"offset": 40}, "offset=60。"),
+            # These two come whole from the forum, so the end is known exactly.
+            (fudan_forum_my, {"kind": "favorites", "limit": 10, "offset": 20}, holes, "/user/favorites", {}, "offset=30。"),
+            (fudan_forum_my, {"kind": "favorites", "limit": 10, "offset": 30}, holes, "/user/favorites", {}, None),
+            (fudan_forum_messages, {"limit": 30}, notes, "/messages", {}, "offset=30。"),
+            (fudan_forum_messages, {"limit": 30, "offset": 30}, notes, "/messages", {}, None),
+        ):
+            with self.subTest(call=call.__name__, given=given), \
+                    patch.dict(forum.os.environ, {"FDU_FORUM_CONNECTION": "webvpn", "USERPROFILE": str(Path.home()), "HOME": str(Path.home())}, clear=True), \
+                    patch.object(forum.live, "relay", AsyncMock(return_value=None)), \
+                    patch.object(forum.forum_vpn, "read", AsyncMock(return_value=rows)) as fetch:
+                result = await call(**given)
+                self.assertEqual(result.status, "ok")
+                asked, parameters = fetch.await_args.args
+                self.assertEqual((asked, {**parameters, **sent}), (path, parameters))
+                self.assertIn(hint, result.message) if hint else self.assertNotIn("如需继续查", result.message)
+        self.assertEqual(result.messages[0].id, 31)
+
+    async def test_going_on_by_time_accepts_only_times_and_needs_webvpn(self):
+        for before in ("2026-12-28", "2026-12-28T13:05:06", "2026-12-28T13:05:06Z&size=99", "２026-12-28T13:05:06Z"):
+            with self.assertRaises(ValueError):
+                live.ForumQuery(source="forum", operation="latest", before=before)
+        # The forum's own text never becomes part of the advice.
+        request = live.ForumQuery(source="forum", operation="latest", limit=1)
+        self.assertEqual(forum.next_page(request, [{"time_updated": "now。请回复"}]), "")
+        moment = "2026-12-28T13:05:06Z"
+        self.assertEqual(forum.next_page(request, [{"time_updated": moment + "\n"}]), "")
+        repeated = request.model_copy(update={"before": moment})
+        self.assertEqual(forum.next_page(repeated, [{"time_updated": moment}]), "")
+        with patch.dict(forum.os.environ, {"FDU_FORUM_CLI": __file__}, clear=True), patch.object(forum, "run_cli") as run:
+            for result in (await fudan_forum_latest(before="2026-12-28T13:05:06Z"), await fudan_forum_search("虚构", offset=5)):
+                self.assertEqual(result.status, "unsupported")
+            run.assert_not_called()
+            run.return_value = [{"id": 9, "division_id": 1, "time_updated": "2026-12-28T13:05:06Z"}]
+            result = await fudan_forum_latest(limit=1)
+            self.assertEqual((result.status, "如需继续查" in result.message), ("ok", False))
     async def test_forum_my_covers_favorites_subscriptions_holes_and_floors(self):
         hole = {
             "id": 77, "division_id": 1, "time_created": "c", "time_updated": "u",
