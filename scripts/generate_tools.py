@@ -38,11 +38,15 @@ uv run --no-sync python scripts/generate_tools.py --check
 | 场景 | 启动参数 | 总工具数 | 只读 | 写入 |
 | :--- | :--- | :---: | :---: | :---: |"""
 MODES_NOTE = (
-    "> 说明：`fudan_system_status` 始终挂载，不受 `--module` 或 `--read-only` 过滤；"
+    "> 表中数量以未保存凭据为准。默认和 full 模式可自动增加一卡通查询（1 项）及邮箱查询（2 项），可用 `--no-auto-tools` 关闭。\n>\n> 说明：`fudan_system_status` 始终挂载，不受 `--preset`、`--module` 或 `--read-only` 过滤；"
     "定时抢场工具（`fudan_venue_grab_*`）随 `campus` 模块挂载，在 `--read-only` 下仅保留 `fudan_venue_grab_status`；"
     "`deploy/stdio` 脚本默认以 `serve --read-only` 启动。"
 )
 MODES: list[tuple[str, list[str]]] = [
+    ("日常预设", ["--preset", "daily"]),
+    ("选课预设", ["--preset", "selection"]),
+    ("教务预设", ["--preset", "academic"]),
+    ("默认预设", ["--preset", "full"]),
     ("只读 · 仅教务与 eLearning", ["--read-only", "--module", "academic"]),
     ("只读 · 教务与校园空间", ["--read-only", "--module", "academic", "--module", "campus"]),
     ("只读 · 仅校园空间", ["--read-only", "--module", "campus"]),
@@ -65,6 +69,8 @@ PROBE = r"""
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import fdu_mcp.__main__ as app
+
+app.credentials.configured_modules = lambda root: set()
 
 async def collect():
     await app.server.prepare(serving=True)

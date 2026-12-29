@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 let identity: [String: Any] = [
@@ -33,6 +34,16 @@ case "read":
     guard status == errSecSuccess else { fail(status) }
     guard let payload = result as? Data else { exit(1) }
     FileHandle.standardOutput.write(payload)
+case "exists":
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    var query = identity
+    query[kSecReturnData as String] = false
+    query[kSecReturnAttributes as String] = false
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    query[kSecUseAuthenticationContext as String] = context
+    let status = SecItemCopyMatching(query as CFDictionary, nil)
+    guard status == errSecSuccess else { fail(status) }
 case "remove":
     let status = SecItemDelete(identity as CFDictionary)
     guard status == errSecSuccess || status == errSecItemNotFound else { fail(status) }

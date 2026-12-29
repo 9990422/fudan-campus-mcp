@@ -5,7 +5,7 @@
 ## 通用配置约定
 
 - **`stdio` 由客户端启动**：`deploy/stdio`、`deploy/stdio.cmd` 与 `python -m fdu_mcp serve` 均通过标准输入/输出（`stdio`）通信，**不要在终端手动启动后等待客户端自动连上**。只需按下方示例写入客户端配置，由客户端自动拉起并管理进程。
-- **优先以绝对路径运行部署脚本**：将下文示例中的 `/绝对路径/to/fudan-campus-mcp` 替换为实际克隆目录的绝对路径（Windows 使用 `C:\绝对路径\to\fudan-campus-mcp\deploy\stdio.cmd`）。`deploy/stdio` 与 `deploy/stdio.cmd` 会**自动切换到仓库根目录**，并默认执行 `serve --read-only`（不含 `--student-mail` 与 `--ecard`）。
+- **优先以绝对路径运行部署脚本**：将下文示例中的 `/绝对路径/to/fudan-campus-mcp` 替换为实际克隆目录的绝对路径（Windows 使用 `C:\绝对路径\to\fudan-campus-mcp\deploy\stdio.cmd`）。`deploy/stdio` 与 `deploy/stdio.cmd` 会**自动切换到仓库根目录**，并默认执行 `serve --read-only`：进程启动时仅探测本地已保存凭据（不存新凭据、不联网）并自动加入只读一卡通（UIS）与 Linux 邮箱读信；发信必须显式开启。传 `--no-auto-tools` 可禁用探测；`--module` 或 `daily`/`selection`/`academic` 预设不探测；显式扩展开关原样生效（`--student-mail-send` 不自动增加读信）。既有部署升级须按[凭据托管说明](authentication.md#进阶自动重登与凭据托管)重建 Mac `keychain-helper` 或更新 Linux 两份 helper 与 `sudoers`。
 - **直接调用 `python -m fdu_mcp` 必须指定工作目录**：如需启用写入操作、邮件发信或绕开 `deploy/stdio` 默认的 `--read-only`，请将命令改为 `.venv/bin/python`（Windows 为 `.venv\Scripts\python.exe`）的绝对路径、传入 `["-m", "fdu_mcp", "serve", ...]`，**并务必将工作目录（`cwd`）设为仓库根目录**。若客户端不支持 `cwd` 字段，请写一个本地包装脚本先 `cd` 到仓库根目录再 `exec` 启动。
 - **模块与确认规则**：参数组合语义见 [快速开始 · 启动方式与权限模式](quickstart.md#4-启动方式与权限模式)，精确工具数与 schema 见 [工具清单](tools.md)。注意：对外写入须 `confirm=true` 与授权；定时抢场登记/撤销**无需 `confirm` 但仍须用户明确授权**（在 `--read-only` 下均会被屏蔽）。
 - **超时设置**：首次冷启动浏览器或聚合多个学校站点耗时较长，建议将客户端工具调用超时设为 **90 秒及以上**。
@@ -49,7 +49,7 @@ ChatGPT / Dot  ──▶  OpenAI Secure MCP Tunnel  ──▶  自托管主机�
 使用命令行注册（推荐绝对路径调用 `deploy/stdio`）：
 
 ```sh
-# 默认只读入口（教务 + 校园空间 + 茶楼，不含饭卡与邮箱）
+# 默认只读入口（教务 + 校园空间 + 茶楼；进程启动时按已保存凭据自动加入只读一卡通与 Linux 邮箱读信）
 claude mcp add fudan-campus -- /绝对路径/to/fudan-campus-mcp/deploy/stdio
 
 # 只读 · 仅教务与 eLearning
@@ -125,7 +125,7 @@ startup_timeout_sec = 20
 tool_timeout_sec = 90
 ```
 
-> 删除 `args` 一行后，会以默认只读模式加载 `academic`、`campus`、`forum` 模块（含系统状态与抢场状态查询工具，详见 [工具清单](tools.md)）。
+> 删除 `args` 一行后，会以默认只读模式加载 `academic`、`campus`、`forum` 模块，并按已保存凭据自动加入只读一卡通与（Linux）邮箱读信（发信须显式开启，可用 `--no-auto-tools` 关闭探测；详见 [工具清单](tools.md)）。
 > 如需读写模式或邮箱发信，请将 `command` 改为 `.venv/bin/python` 绝对路径，设置 `cwd = "/绝对路径/to/fudan-campus-mcp"`，并传入 `args = ["-m", "fdu_mcp", "serve", ...]`。
 
 ---
@@ -196,7 +196,7 @@ tool_timeout_sec = 90
 
 1. 在远端主机完成依赖安装、首次桌面登录（可通过 SSH X11 转发或临时 VNC 完成），并配置本机到远端的 SSH 密钥免密登录（支持 `BatchMode=yes`）。
 2. 将下方示例中的 `your-ssh-host-alias` 和远端仓库路径（示例为 `/opt/fudan-course-mcp`）替换为你的实际配置。
-3. 示例使用远端 `deploy/stdio`（默认只读，会自动切换工作目录，不含饭卡与邮箱）。如需直接调用远端 `python -m fdu_mcp serve ...`，必须先切换工作目录，例如将最后一项改为：`cd /你的远端仓库路径 && exec .venv/bin/python -m fdu_mcp serve --student-mail --ecard`。
+3. 示例使用远端 `deploy/stdio`（默认只读，会自动切换工作目录；进程启动时按已保存凭据自动加入只读一卡通与 Linux 邮箱读信，发信须显式开启，加 `--no-auto-tools` 可关闭探测）。如需直接调用远端 `python -m fdu_mcp serve ...`，必须先切换工作目录，例如将最后一项改为：`cd /你的远端仓库路径 && exec .venv/bin/python -m fdu_mcp serve --student-mail --ecard`。
 
 **OpenAI Codex（`~/.codex/config.toml`）：**
 

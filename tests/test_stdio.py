@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,8 @@ browser.state_dir = lambda: temporary_state
 os.environ.pop("FDU_FORUM_CLI", None)
 os.environ.pop("FDU_FORUM_CONNECTION", None)
 from fdu_mcp.__main__ import main
+from fdu_mcp import credentials
+credentials.configured_modules = lambda root: set()
 sys.argv[1:] = ['serve', *sys.argv[2:]]
 main()
 """
@@ -104,6 +107,96 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                         await session.initialize()
                         tools = (await session.list_tools()).tools
                         self.assertEqual({tool.name for tool in tools if tool.name != "fudan_system_status"}, expected)
+
+    async def test_preset_tool_sets_and_extension_switches(self):
+        daily = {
+            "fudan_academic_overview", "fudan_weekly_timetable", "fudan_course_exams",
+            "fudan_classroom_availability", "fudan_library_occupancy", "fudan_library_seats",
+            "fudan_canteen_crowd", "fudan_bus_schedule",
+        }
+        selection = {
+            "fudan_jw_semesters", "fudan_jw_selected_courses", "fudan_jw_lessons",
+            "fudan_jw_syllabus", "fudan_jw_curriculum", "fudan_weekly_timetable",
+            "fudan_forum_course_reviews",
+        }
+        academic = {name for name in TOOLS if name.startswith(
+            ("fudan_jw_", "fudan_elearning_", "fudan_course_", "fudan_weekly_", "fudan_academic_", "fudan_school_"))
+        } | {"fudan_jw_notices", "fudan_school_notices"}
+        full = TOOLS.keys() | GRAB_TOOLS | {"fudan_jw_notices", "fudan_library_occupancy", "fudan_school_notices"}
+        write_tools = {
+            "fudan_library_book_seat", "fudan_venue_book", "fudan_venue_cancel",
+            "fudan_forum_reply", "fudan_forum_post",
+            "fudan_venue_grab_schedule", "fudan_venue_grab_cancel",
+            "fudan_student_mail_send",
+        }
+        full_read_only = full - write_tools
+        cases = (
+            (["--preset", "daily"], daily, True),
+            (["--preset", "selection"], selection, True),
+            (["--preset", "academic"], academic, True),
+            (["--preset", "full"], full, False),
+            (["--preset", "full", "--read-only"], full_read_only, True),
+            (["--preset", "daily", "--ecard"], daily | {"fudan_ecard"}, True),
+            (["--preset", "daily", "--read-only", "--student-mail"],
+             daily | {"fudan_student_inbox", "fudan_student_mail_read"}, True),
+            (["--preset", "daily", "--student-mail-send"], daily | {"fudan_student_mail_send"}, False),
+            (["--preset", "selection", "--ecard"], selection | {"fudan_ecard"}, True),
+            (["--preset", "full", "--ecard", "--student-mail"],
+             full | {"fudan_ecard", "fudan_student_inbox", "fudan_student_mail_read", "fudan_student_mail_send"},
+             False),
+            (["--preset", "full", "--read-only", "--student-mail-send"], full_read_only, True),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            for args, expected, expect_all_read_only in cases:
+                with self.subTest(args=args):
+                    params = StdioServerParameters(command=sys.executable, args=["-c", START, temp, *args])
+                    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+                        await session.initialize()
+                        tools = (await session.list_tools()).tools
+                        names = {tool.name for tool in tools}
+                        self.assertIn("fudan_system_status", names)
+                        self.assertEqual(names - {"fudan_system_status"}, expected)
+                        if "full" not in args:
+                            self.assertTrue(names.isdisjoint(GRAB_TOOLS))
+                        if expect_all_read_only:
+                            self.assertTrue(all(tool.annotations.readOnlyHint for tool in tools))
+
+    async def test_saved_credentials_only_add_queries_to_default_scope(self):
+        card = {"fudan_ecard"}
+        inbox = {"fudan_student_inbox", "fudan_student_mail_read"}
+        send = {"fudan_student_mail_send"}
+        both = {"ecard", "mail"}
+        cases = (
+            ([], {"ecard"}, card),
+            ([], {"mail"}, inbox),
+            ([], both, card | inbox),
+            (["--preset", "full", "--read-only"], both, card | inbox),
+            (["--student-mail-send"], both, card | send),
+            (["--student-mail"], both, card | inbox | send),
+            (["--no-auto-tools"], None, set()),
+            (["--no-auto-tools", "--ecard"], None, card),
+            (["--module", "campus"], None, set()),
+            (["--preset", "daily"], None, set()),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            for args, saved, expected in cases:
+                with self.subTest(args=args):
+                    probe = repr(saved) if saved else 'sys.exit("unexpected discovery")'
+                    start = START.replace("lambda root: set()", "lambda root: " + probe)
+                    params = StdioServerParameters(command=sys.executable, args=["-c", start, temp, *args])
+                    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+                        await session.initialize()
+                        names = {t.name for t in (await session.list_tools()).tools}
+                        self.assertEqual(names & (card | inbox | send), expected)
+
+    def test_preset_and_module_are_mutually_exclusive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc = subprocess.run(
+                [sys.executable, "-c", START, temp, "--preset", "daily", "--module", "academic"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("not allowed with argument", proc.stderr)
 
     async def test_read_only_mail_mode_does_not_register_any_write_tools(self):
         with tempfile.TemporaryDirectory() as temp:
