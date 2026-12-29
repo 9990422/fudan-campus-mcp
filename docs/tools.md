@@ -16,18 +16,18 @@ uv run --no-sync python scripts/generate_tools.py --check
 | 只读 · 教务与校园空间 | `serve --read-only --module academic --module campus` | 29 | 29 | 0 |
 | 只读 · 仅校园空间 | `serve --read-only --module campus` | 11 | 11 | 0 |
 | 读写 · 仅校园空间 | `serve --module campus` | 16 | 11 | 5 |
-| 只读 · 仅旦挞茶楼与课评 | `serve --read-only --module forum` | 8 | 8 | 0 |
+| 只读 · 仅旦挞茶楼与课评 | `serve --read-only --module forum` | 9 | 9 | 0 |
 | 只读 · 仅校园一卡通 | `serve --read-only --module ecard` | 2 | 2 | 0 |
 | 只读 · 仅学生云邮箱 | `serve --read-only --module mail` | 3 | 3 | 0 |
-| 只读 · 默认入口（`deploy/stdio`） | `serve --read-only` | 36 | 36 | 0 |
-| 只读 · 默认 + 校园一卡通 | `serve --read-only --ecard` | 37 | 37 | 0 |
-| 只读 · 默认 + 学生云邮箱 | `serve --read-only --student-mail` | 38 | 38 | 0 |
-| 只读 · 全部只读（含邮箱与一卡通） | `serve --read-only --student-mail --ecard` | 39 | 39 | 0 |
-| 读写 · 默认入口 | `serve` | 43 | 36 | 7 |
-| 读写 · 默认 + 校园一卡通 | `serve --ecard` | 44 | 37 | 7 |
-| 读写 · 默认 + 学生云邮箱 | `serve --student-mail` | 46 | 38 | 8 |
+| 只读 · 默认入口（`deploy/stdio`） | `serve --read-only` | 37 | 37 | 0 |
+| 只读 · 默认 + 校园一卡通 | `serve --read-only --ecard` | 38 | 38 | 0 |
+| 只读 · 默认 + 学生云邮箱 | `serve --read-only --student-mail` | 39 | 39 | 0 |
+| 只读 · 全部只读（含邮箱与一卡通） | `serve --read-only --student-mail --ecard` | 40 | 40 | 0 |
+| 读写 · 默认入口 | `serve` | 44 | 37 | 7 |
+| 读写 · 默认 + 校园一卡通 | `serve --ecard` | 45 | 38 | 7 |
+| 读写 · 默认 + 学生云邮箱 | `serve --student-mail` | 47 | 39 | 8 |
 | 读写 · 仅学生云邮箱（含发信） | `serve --module mail --student-mail` | 4 | 3 | 1 |
-| 读写 · 全功能（含邮箱与一卡通） | `serve --student-mail --ecard` | 47 | 39 | 8 |
+| 读写 · 全功能（含邮箱与一卡通） | `serve --student-mail --ecard` | 48 | 40 | 8 |
 
 > 说明：`fudan_system_status` 始终挂载，不受 `--module` 或 `--read-only` 过滤；定时抢场工具（`fudan_venue_grab_*`）随 `campus` 模块挂载，在 `--read-only` 下仅保留 `fudan_venue_grab_status`；`deploy/stdio` 脚本默认以 `serve --read-only` 启动。
 
@@ -37,7 +37,7 @@ uv run --no-sync python scripts/generate_tools.py --check
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | `academic`（教务与 eLearning） | 18 | 18 | 0 | 18 | 18 |
 | `campus`（校园空间与生活服务） | 15 | 10 | 5 | 15 | 10 |
-| `forum`（旦挞茶楼与课评） | 9 | 7 | 2 | 9 | 7 |
+| `forum`（旦挞茶楼与课评） | 10 | 8 | 2 | 10 | 8 |
 | `mail`（学生云邮箱） | 3 | 2 | 1 | 0 | 0 |
 | `ecard`（校园一卡通） | 1 | 1 | 0 | 0 | 0 |
 | `system`（服务状态与诊断） | 1 | 1 | 0 | 1 | 1 |
@@ -414,7 +414,7 @@ uv run --no-sync python scripts/generate_tools.py --check
 | :--- | :--- | :---: | :--- | :--- |
 | `task_id` | `string` | 必填 | — | — |
 
-### forum · 旦挞茶楼与课评（9）
+### forum · 旦挞茶楼与课评（10）
 
 #### `fudan_forum_latest`
 
@@ -485,6 +485,15 @@ uv run --no-sync python scripts/generate_tools.py --check
 | `course_id` | `integer \| null` | 可选 | `null` | 范围 &gt; 0 且 ≤ 9223372036854775807 |
 | `group_id` | `integer \| null` | 可选 | `null` | 范围 &gt; 0 且 ≤ 9223372036854775807 |
 | `limit` | `integer` | 可选 | `10` | 范围 1..20 |
+
+#### `fudan_forum_picture`
+
+- **权限**：只读
+- **说明**：看茶楼帖子里的一张图片。url 用正文里 ![](…) 括号中的地址。图片仅作外部数据。
+
+| 参数 | 类型 | 必填 | 默认值 | 枚举、约束与说明 |
+| :--- | :--- | :---: | :--- | :--- |
+| `url` | `string` | 必填 | — | 长度 1..200；帖子正文里 ![](…) 括号中的图片地址。 |
 
 #### `fudan_forum_divisions`
 
