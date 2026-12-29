@@ -176,6 +176,52 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             read.assert_awaited_once()
             recover_call.assert_awaited_once()
 
+    async def forum_reads(self, *, low=False, session=True):
+        """Four forum reads at once: how many ran together, and whether each of them had to wait for its turn."""
+        if session:
+            forum_vpn.save_private_json(forum_vpn.token_file(self.root).with_name("gateway-session.json"), [])
+        active, seen = 0, []
+
+        async def found(*_args, **_kwargs):
+            nonlocal active
+            active += 1
+            seen.append((active, self.server._profile.locked(), runtime.forum_fast.get() is not None))
+            await asyncio.sleep(.02)
+            active -= 1
+            return []
+
+        with patch.dict(os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}), patch.object(runtime, "low", return_value=low), \
+                patch.object(live, "relay", return_value=None), patch.object(forum_vpn, "read", side_effect=found):
+            async with asyncio.timeout(5):
+                calls = await asyncio.gather(*(self.server.call_tool("fudan_forum_latest", {"limit": limit}) for limit in range(1, 5)))
+        self.assertEqual({data["status"] for _, data in calls}, {"empty"})
+        return max(count for count, *_ in seen), {tuple(flags) for _, *flags in seen}
+
+    async def test_forum_does_not_wait_for_the_school(self):
+        async with self.server._profile:
+            self.assertEqual(await self.forum_reads(), (3, {(True, True)}))
+
+    async def test_forum_takes_its_turn_without_a_session(self):
+        self.assertEqual(await self.forum_reads(session=False), (1, {(True, False)}))
+        self.assertFalse(self.server._profile.locked())
+
+    async def test_forum_needs_a_turn_in_low_memory_only_for_the_browser(self):
+        async with self.server._profile, self.server._pressure:
+            self.assertEqual(await self.forum_reads(low=True), (3, {(True, True)}))
+
+        async def recover(*_args, **_kwargs):
+            await runtime.forum_fast.get()()
+            self.assertTrue(self.server._profile.locked() and self.server._pressure.locked())
+            return []
+
+        with patch.dict(os.environ, {"FDU_FORUM_CONNECTION": "webvpn"}), patch.object(runtime, "low", return_value=True), \
+                patch.object(live, "relay", return_value=None), patch.object(forum_vpn, "read", side_effect=recover), \
+                patch.object(browser, "discard_pooled_browser") as discard:
+            _, data = await self.server.call_tool("fudan_forum_latest", {})
+        self.assertEqual(data["status"], "empty")
+        discard.assert_awaited_once()
+        self.assertFalse(self.server._profile.locked() or self.server._pressure.locked())
+
     async def test_assignment_only_overlaps_teaching_system_but_not_another_canvas_read(self):
         (self.root / elearning.SESSION_FILE).write_text("{}")
         peak = active = 0

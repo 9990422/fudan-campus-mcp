@@ -1,8 +1,10 @@
 import asyncio
+import base64
 import json
 import os
 import re
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -22,6 +24,7 @@ MISSING_VPN = webvpn_cas.MANUAL
 MISSING_FORUM = "需要登录旦挞茶楼。请在 RN 专用浏览器的登录终端输入 forum。"
 REPLY_UNKNOWN = "回复结果未知，请检查原帖，不要自动重发。"
 VPN_AUTO_LOCK = asyncio.Lock()
+TOKEN_LOCK = asyncio.Lock()
 
 
 class BrowserRequired(Exception):
@@ -37,9 +40,11 @@ class Unclear(SourceError):
 
 
 class GatewayRequest:
-    def __init__(self, request: http_session.Client, *, renewable=False):
+    def __init__(self, request: http_session.Client, *, renewable=False, beside=None):
         self.request = request
         self.renewable = renewable
+        # The saved cookies that it began with, if it runs beside a query that may replace them.
+        self.beside = beside
 
     async def cookies(self, _url):
         return (await self.request.storage_state())["cookies"]
@@ -102,6 +107,15 @@ def save_token(path: Path, payload):
     save_private_json(path, {"access": access, "refresh": refresh})
 
 
+def lapsed(access):
+    """Whether the date in the token itself has passed, so that asking with it would be in vain."""
+    try:
+        part = access.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["exp"] < time.time() + 10
+    except (IndexError, KeyError, TypeError, ValueError):
+        return False
+
+
 def save_private_json(path: Path, payload):
     temporary = None
     try:
@@ -147,8 +161,16 @@ async def remember_vpn(context, root):
                if cookie["domain"].lstrip(".") == campus_gateway.VPN_HOST]
     if cookies:
         token_path = token_file(root)
-        if not isinstance(context, GatewayRequest) or cookies != saved_vpn_cookies(root):
-            save_private_json(token_path.with_name("gateway-session.json"), cookies)
+        session_path = token_path.with_name("gateway-session.json")
+        gateway = isinstance(context, GatewayRequest)
+        if gateway and context.beside:
+            # It may skip this, but must never replace a session that is newer than its own.
+            if cookies != context.beside:
+                with suppress(browser.ProfileBusy), browser.profile_lock():
+                    if saved_vpn_cookies(root) == context.beside:
+                        save_private_json(session_path, cookies)
+        elif not gateway or cookies != saved_vpn_cookies(root):
+            save_private_json(session_path, cookies)
         save_private_json(token_path.with_name("gateway-last-success.json"),
                           {"confirmed_at": datetime.now(TZ).isoformat(timespec="seconds")})
 
@@ -230,7 +252,7 @@ async def with_vpn(context, root, url, **kwargs):
                 raise SourceError("request_failed", REPLY_UNKNOWN) from None
             raise
 
-    return await using_vpn(context, root, send, allow_direct=not post)
+    return await using_vpn(context, root, send, allow_direct=not post or url.startswith(AUTH))
 
 
 async def using_vpn(context, root, load, *, allow_direct=False):
@@ -244,7 +266,13 @@ async def using_vpn(context, root, load, *, allow_direct=False):
                 raise BrowserRequired from None
             context.renewable = False
         async with VPN_AUTO_LOCK:
-            await sign_in_vpn(context, root)
+            beside = context.beside if isinstance(context, GatewayRequest) else None
+            newer = saved_vpn_cookies(root) if beside else None
+            if newer and newer != beside:  # Another query has signed in while this one waited.
+                await context.add_cookies(newer)
+                context.beside = newer
+            else:
+                await sign_in_vpn(context, root)
             response = await load()
     token_file(root).with_name("uis-manual-login-required").unlink(missing_ok=True)
     return response
@@ -336,7 +364,7 @@ class MalformedCookies(BrowserRequired):
     """Cached gateway cookies could not be loaded cleanly."""
 
 
-async def _gateway_request(cookies, load, root, *, pooled=True):
+async def _gateway_request(cookies, load, root, *, pooled=True, beside=False):
     try:
         request = await http_session.new_context(storage_state={"cookies": cookies, "origins": []},
                                                  scope=("webvpn", root) if pooled else None)
@@ -346,14 +374,30 @@ async def _gateway_request(cookies, load, root, *, pooled=True):
         raise MalformedCookies from error
     try:
         pool = browser._idle_pool
-        renewable = (pooled and runtime.managed.get() and pool is not None and pool.context is None
+        renewable = (pooled and runtime.managed.get() and (beside or pool is not None and pool.context is None)
                      and not token_file(root).with_name("uis-manual-login-required").exists())
-        return await load(GatewayRequest(request, renewable=renewable), root)
+        return await load(GatewayRequest(request, renewable=renewable, beside=cookies if beside else None), root)
     finally:
         await request.dispose()
 
 
 async def read_with_session(load, *, retry_on_timeout: bool = True):
+    lane, silent = runtime.forum_fast.get() if retry_on_timeout else None, False
+    if lane is not None:
+        # The saved sessions can be read, and renewed, while another query holds the browser profile.
+        root = browser.state_dir()
+        if cookies := saved_vpn_cookies(root):
+            try:
+                return await _gateway_request(cookies, load, root, beside=True)
+            except BrowserRequired:
+                pass
+            except (browser.BrowserError, TimeoutError):
+                silent = True
+        try:
+            async with runtime.wait_budget():
+                await lane()
+        except TimeoutError:
+            raise browser.ProfileBusy from None
     with browser.profile_lock() as root:
         cookies = saved_vpn_cookies(root)
         if cookies:
@@ -361,6 +405,8 @@ async def read_with_session(load, *, retry_on_timeout: bool = True):
                 try:
                     if not retry_on_timeout:
                         return await _gateway_request(cookies, load, root, pooled=False)
+                    if silent:  # This node of the gateway has just been asked in vain.
+                        raise TimeoutError
                     return await _gateway_request(cookies, load, root)
                 except MalformedCookies:
                     cookies = []
@@ -399,24 +445,35 @@ async def remember_result(context, root, payload, post):
             raise
 
 
+async def renew_token(context, root, used):
+    """An access token lasts half an hour. Queries that find it lapsed together renew it once."""
+    path = token_file(root)
+    async with TOKEN_LOCK:
+        access, refresh = tokens(json.loads(path.read_text(encoding="utf-8")))
+        if access != used:
+            return access
+        status, refreshed = await with_vpn(context, root, AUTH + "/refresh", token=refresh, post=True)
+        if status == 401:
+            await use_stored_forum_login(context, root)
+            refreshed = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            save_token(path, refreshed)
+        return tokens(refreshed)[0]
+
+
 async def read_in_browser(context, root, path, parameters, *, base=FORUM, data=None, post=False):
     path_to_token = token_file(root)
     if not path_to_token.exists():
         await use_stored_forum_login(context, root)
-    access, refresh = tokens(json.loads(path_to_token.read_text(encoding="utf-8")))
+    access, _ = tokens(json.loads(path_to_token.read_text(encoding="utf-8")))
     query = urlencode(parameters) if parameters else ""
     url = f"{base}{path}?{query}" if query else f"{base}{path}"
-    status, payload = await with_vpn(context, root, url, token=access, data=data, post=post)
-    if status in (200, 201):
-        await remember_result(context, root, payload, post)
-        return payload
-    status, refreshed = await with_vpn(context, root, AUTH + "/refresh", token=refresh, post=True)
-    if status == 401:
-        await use_stored_forum_login(context, root)
-        access, _ = tokens(json.loads(path_to_token.read_text(encoding="utf-8")))
-    else:
-        save_token(path_to_token, refreshed)
-        access, _ = tokens(refreshed)
+    if not lapsed(access):
+        status, payload = await with_vpn(context, root, url, token=access, data=data, post=post)
+        if status in (200, 201):
+            await remember_result(context, root, payload, post)
+            return payload
+    access = await renew_token(context, root, access)
     status, payload = await with_vpn(context, root, url, token=access, data=data, post=post)
     if status == 401:
         raise SourceError("login_required", MISSING_FORUM)

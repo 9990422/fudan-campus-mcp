@@ -24,6 +24,11 @@ INDEPENDENT = set(public_cache.PUBLIC) | {
 FAST_READS = {"fudan_elearning_courses", "fudan_elearning_course_updates",
               "fudan_elearning_assignment_detail"}
 
+# Saved sessions are enough for these, so they need not wait until a query of the school is done.
+FORUM_READS = {"fudan_forum_latest", "fudan_forum_search", "fudan_forum_thread",
+               "fudan_forum_messages", "fudan_forum_my", "fudan_forum_course_reviews"}
+FORUM_LANES = 3
+
 
 def compact(value, schema, definitions):
     """Drop only declared, optional nulls. Preserve required nulls and opaque maps."""
@@ -106,6 +111,7 @@ class CampusMCP(FastMCP):
         self._generation = 0
         self._diagnostic = asyncio.Lock()
         self._canvas = asyncio.Lock()
+        self._forum = asyncio.Semaphore(FORUM_LANES)
         self._pressure = asyncio.Lock()
         self._backoff = runtime.Backoff()
 
@@ -118,17 +124,25 @@ class CampusMCP(FastMCP):
         root = browser.state_dir()
         managed = self._serving and not name.startswith("fudan_venue_")
         protect = managed and bool(tool.annotations and tool.annotations.readOnlyHint)
-        limited = managed and runtime.low()
+        forum = (managed and name in FORUM_READS
+                 and (root / "forum" / "gateway-session.json").is_file())
+        limited = managed and not forum and runtime.low()  # A forum read is one small answer without a browser.
         agenda = name == "fudan_academic_overview"
         args = arguments or {}
         ddl = agenda and (args.get("view") == "assignments" or args.get("window") == "overdue")
         fast = (managed and not limited and (name in FAST_READS or ddl)
                 and (root / "elearning-session.json").is_file())
-        gate = self._canvas if fast else self._public if name in INDEPENDENT else self._profile
+        gate = (self._canvas if fast else self._forum if forum
+                else self._public if name in INDEPENDENT else self._profile)
         start = queued_at if queued_at is not None else monotonic()
         stats = performance.Activity()
         async with AsyncExitStack() as stack:
             exclusive = False
+
+            async def low_memory():
+                await stack.enter_async_context(self._pressure)
+                await stack.enter_async_context(runtime.slot(root, "low-memory"))
+                await browser.discard_pooled_browser()
 
             async def profile_lane():
                 nonlocal exclusive
@@ -137,6 +151,8 @@ class CampusMCP(FastMCP):
                     if managed:
                         await stack.enter_async_context(runtime.slot(root, "private-read"))
                     exclusive = True
+                    if forum and runtime.low():
+                        await low_memory()
 
             try:
                 async with runtime.wait_budget():
@@ -152,12 +168,11 @@ class CampusMCP(FastMCP):
                     else:
                         await stack.enter_async_context(gate)
                         if managed:
-                            await stack.enter_async_context(runtime.slot(
-                                root, "canvas-read" if fast else "notice", 1 if fast or limited else 2))
+                            group, count = (("canvas-read", 1) if fast else ("forum-read", FORUM_LANES) if forum
+                                            else ("notice", 1 if limited else 2))
+                            await stack.enter_async_context(runtime.slot(root, group, count))
                     if limited:
-                        await stack.enter_async_context(self._pressure)
-                        await stack.enter_async_context(runtime.slot(root, "low-memory"))
-                        await browser.discard_pooled_browser()
+                        await low_memory()
             except TimeoutError:
                 await self.record(name, start, monotonic(), "queue_timeout", mode="queue")
                 raise ToolError("前一项查询尚未结束，本次未执行。请稍后再试。") from None
@@ -171,6 +186,7 @@ class CampusMCP(FastMCP):
                 stack.callback(runtime.index_cache_only.reset, runtime.index_cache_only.set(True))
             stack.callback(runtime.managed.reset, runtime.managed.set(managed))
             stack.callback(runtime.elearning_fast.reset, runtime.elearning_fast.set(profile_lane if fast else None))
+            stack.callback(runtime.forum_fast.reset, runtime.forum_fast.set(profile_lane if forum else None))
             token = performance.activity.set(stats)
             try:
                 result = await super().call_tool(name, arguments)

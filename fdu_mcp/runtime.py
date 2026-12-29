@@ -15,6 +15,7 @@ index_cache_only = ContextVar("mcp_index_cache_only", default=False)
 COOLDOWN_MESSAGE = "该查询连续三次连接失败，已暂缓请求，请 20 秒后再试。"
 refreshing = ContextVar("mcp_refreshing", default=False)
 elearning_fast = ContextVar("elearning_fast", default=None)
+forum_fast = ContextVar("forum_fast", default=None)
 
 
 def available_mib():
