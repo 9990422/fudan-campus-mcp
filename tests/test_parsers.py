@@ -60,6 +60,12 @@ class TimetableTests(unittest.TestCase):
         self.assertIsNone(items[1].location)
         self.assertNotIn("12345", str(items))
 
+    def test_teachers_of_a_lesson_are_kept(self):
+        given = (["虚构甲", " 虚构乙 "], [], None, "虚构甲", [{"name": "虚构甲"}, "", "虚构丙"])
+        lessons = [activity(1, [1]), *({**activity(1, [1]), "teachers": value} for value in given)]
+        items = p.classes({"activities": lessons}, date(2042, 9, 8), 1)
+        self.assertEqual([item.teachers for item in items], [None, ["虚构甲", "虚构乙"], None, None, None, ["虚构丙"]])
+
     def test_escaped_semester_json(self):
         html = '<select id="allSemesters"><option value="72"></option></select>' + (
             '<script>var semesters = JSON.parse(' +

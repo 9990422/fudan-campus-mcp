@@ -40,6 +40,7 @@ class Item(BaseModel):
     ends_at: datetime | None = None
     location: str | None = None
     course_code: str | None = None
+    teachers: list[str] | None = None
     sitting: str | None = None
     exam_type: str | None = None
     week: int | None = None
@@ -165,6 +166,12 @@ def optional_string(value) -> str | None:
     return value.strip() or None
 
 
+def teacher_names(value) -> list[str] | None:
+    """An extra. An unknown shape is left out, it must not cost the timetable."""
+    names = value if isinstance(value, list) else []
+    return [name.strip() for name in names if isinstance(name, str) and name.strip()] or None
+
+
 def classes(table: dict, monday: CalendarDate, week: int) -> list[Item]:
     try:
         activities = table["activities"]
@@ -192,6 +199,7 @@ def classes(table: dict, monday: CalendarDate, week: int) -> list[Item]:
                 category="课程", source=COURSES, title=name, date=day, week=week, weekday=weekday,
                 periods=list(range(start, end + 1)), location=optional_string(activity.get("room")),
                 course_code=optional_string(activity.get("lessonCode")),
+                teachers=teacher_names(activity.get("teachers")),
                 starts_at=start_clock, ends_at=end_clock,
                 period_clock_source=PERIOD_CLOCK_SOURCE if start_clock else None,
             ))

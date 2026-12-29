@@ -129,6 +129,19 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([message.anonyname for message in messages], ["Bob", "Bob", "Bob", None, None])
         self.assertNotIn("内部字段", "".join(item.model_dump_json() for item in (*thread, *messages)))
 
+    def test_counts_given_by_the_forum_are_kept(self):
+        floor = {"hole_id": 32, "id": 64, "ranking": 0, "like": 3, "dislike": 9, "content": "虚构"}
+        hole = {"id": 32, "division_id": 1, "reply": 12, "view": 345, "floors": {"first_floor": floor}}
+        for operation in ("latest", "favorites", "subscriptions", "my_holes"):
+            post, = forum.read_posts(operation, [hole], 10)
+            self.assertEqual((post.replies, post.views, post.likes), (12, 345, 3))
+        for operation in ("view", "search", "my_floors"):
+            post, = forum.read_posts(operation, [floor], 10)
+            self.assertEqual((post.replies, post.views, post.likes), (None, None, 3))
+        # A count that the forum leaves out stays unknown and does not turn into 0.
+        post, = forum.read_posts("latest", [{"id": 33, "division_id": 1}], 10)
+        self.assertEqual((post.replies, post.views, post.likes), (None, None, None))
+
     async def test_thread_defaults_to_thirty_and_accepts_fifty(self):
         with patch.object(forum, "query", new_callable=AsyncMock) as query:
             await fudan_forum_thread(32)
