@@ -12,6 +12,10 @@ uv run --no-sync python scripts/generate_tools.py --check
 
 | 场景 | 启动参数 | 总工具数 | 只读 | 写入 |
 | :--- | :--- | :---: | :---: | :---: |
+| 日常预设 | `serve --preset daily` | 9 | 9 | 0 |
+| 选课预设 | `serve --preset selection` | 8 | 8 | 0 |
+| 教务预设 | `serve --preset academic` | 19 | 19 | 0 |
+| 默认预设 | `serve --preset full` | 44 | 37 | 7 |
 | 只读 · 仅教务与 eLearning | `serve --read-only --module academic` | 19 | 19 | 0 |
 | 只读 · 教务与校园空间 | `serve --read-only --module academic --module campus` | 29 | 29 | 0 |
 | 只读 · 仅校园空间 | `serve --read-only --module campus` | 11 | 11 | 0 |
@@ -29,7 +33,7 @@ uv run --no-sync python scripts/generate_tools.py --check
 | 读写 · 仅学生云邮箱（含发信） | `serve --module mail --student-mail` | 4 | 3 | 1 |
 | 读写 · 全功能（含邮箱与一卡通） | `serve --student-mail --ecard` | 48 | 40 | 8 |
 
-> 说明：`fudan_system_status` 始终挂载，不受 `--module` 或 `--read-only` 过滤；定时抢场工具（`fudan_venue_grab_*`）随 `campus` 模块挂载，在 `--read-only` 下仅保留 `fudan_venue_grab_status`；`deploy/stdio` 脚本默认以 `serve --read-only` 启动。
+> 说明：`fudan_system_status` 始终挂载，不受 `--preset`、`--module` 或 `--read-only` 过滤；定时抢场工具（`fudan_venue_grab_*`）随 `campus` 模块挂载，在 `--read-only` 下仅保留 `fudan_venue_grab_status`；`deploy/stdio` 脚本默认以 `serve --read-only` 启动。
 
 ## 模块汇总
 
@@ -98,7 +102,7 @@ uv run --no-sync python scripts/generate_tools.py --check
 #### `fudan_academic_overview`
 
 - **权限**：只读
-- **说明**：按北京时间查今天、明天、本周、下周、未来 7 天（含今天）或最近 30 天的逾期作业。查 DDL 直接用 view=assignments，可传课名或代码，无需先查课程；含已交，仅列有截止日期的作业并返回详情 ID。agenda 默认今天，todo 默认本周。
+- **说明**：按北京时间查今天、明天、本周、下周、未来 7 天（含今天）或最近 30 天的逾期作业。查 DDL 直接用 view=assignments，可传课名或代码，无需先查课程；含已交，仅列有截止日期的作业并返回详情 ID。agenda 默认今天，todo 默认本周，排除已结束考试。
 
 | 参数 | 类型 | 必填 | 默认值 | 枚举、约束与说明 |
 | :--- | :--- | :---: | :--- | :--- |

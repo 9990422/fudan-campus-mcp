@@ -125,12 +125,27 @@ uv run --no-sync python -m fdu_mcp login
 
 在客户端配置中推荐直接填写上述脚本的**绝对路径**。如需启用写入操作或学生云邮箱发信，请**不要**使用 `deploy/stdio` / `deploy/stdio.cmd`，而应改为直接调用 `.venv/bin/python`（Windows 为 `.venv\Scripts\python.exe`）运行 `python -m fdu_mcp serve ...`，**同时必须将工作目录（`cwd`）设为仓库根目录**。
 
+### 工具预设
+
+在客户端的启动参数中加入 `["--preset", "daily"]`，重新连接后，模型只会看到日常查询需要的工具和服务状态。可选预设如下。
+
+| 预设 | 适用范围 |
+| --- | --- |
+| `daily` | 日程与作业、周课表、考试、空教室、图书馆人数和空座、食堂人流、校车 |
+| `selection` | 学期、已选课程、开课查询、大纲、培养方案、周课表、旦挞课评 |
+| `academic` | 教务与 eLearning，工具范围同 `--module academic` |
+| `full` | 等同于不指定预设，加载教务、校园、旦挞。邮箱和一卡通仍需显式启用 |
+
+`--preset` 与 `--module` 不能同时使用。预设不会改变启动脚本的只读限制。工具数见[自动生成的清单](tools.md)。
+
+保存账号不会自动增加工具。如果希望每次启动都能查饭卡和读邮件，可将只读脚本的参数固定为 `["--preset", "daily", "--ecard", "--student-mail"]`。一卡通使用 UIS 登录，学生邮箱另需[客户端专用密码](authentication.md)。
+
 ### `serve` 参数规则
 
 以下规则对应 `fdu_mcp/__main__.py` 的 `configure_tools` 与 `grab.register`：
 
 - **`--read-only`**：移除全部写入工具（图书馆预约、体育场馆预约/取消、定时抢场登记/撤销、茶楼回帖与发帖、邮件发送），并在定时抢场工具中仅保留查询状态（`fudan_venue_grab_status`）。
-- **`--module <模块>`**（可重复，可选值：`academic`、`campus`、`forum`、`mail`、`ecard`）：省略时默认加载 `academic`、`campus`、`forum`（不含 `ecard` 与 `mail`）。`fudan_system_status` 始终注册；`fudan_venue_grab_status` 在省略 `--module` 或包含 `campus` 时注册。
+- **`--module <模块>`**（可重复，可选值：`academic`、`campus`、`forum`、`mail`、`ecard`）：未指定模块或预设时默认加载 `academic`、`campus`、`forum`（不含 `ecard` 与 `mail`）。`fudan_system_status` 始终注册；`fudan_venue_grab_status` 在默认模式、`full` 预设或显式选择 `campus` 模块时注册。
 - **`--ecard`**：在当前模块集合上增开 `ecard` 模块（即使 `--module` 未列出 `ecard` 也会加入）。
 - **`--student-mail`**：启用学生云邮箱工具（配合 `--read-only` 时仅开放只读检索与读信；不加 `--read-only` 时同时开放发信）。**注意**：若同时传入了 `--module`，`--student-mail` **不会**自动添加 `mail` 模块，必须同时写上 `--module mail`（或省略 `--module`）。
 - **`--student-mail-send`**：仅启用邮件发信工具（不含收件箱检索与读信；若同时加了 `--read-only`，发信工具仍会被移除）。同样若传入了 `--module`，需包含 `--module mail`。
@@ -141,7 +156,7 @@ uv run --no-sync python -m fdu_mcp login
 
 | 使用场景 | 客户端启动命令（macOS / Linux） | 权限说明 |
 | :--- | :--- | :--- |
-| **只读 · 仅教务与 eLearning（推荐起步）** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --module academic` | 只读，上下文占用最小 |
+| **只读 · 仅教务与 eLearning（推荐起步）** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --module academic` | 仅加载教务、eLearning 和服务状态 |
 | **只读 · 教务 + 校园空间** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --module academic --module campus` | 含空教室、图书馆空座、食堂、宿舍电量、校车、体育馆可约时段与抢场状态查询 |
 | **只读 · 默认入口（教务 + 校园空间 + 茶楼）** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio` | 默认只读，不含校园一卡通与学生云邮箱 |
 | **只读 · 仅旦挞茶楼** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --module forum` | 仅茶楼与课评只读工具（新能力需 `FDU_FORUM_CONNECTION=webvpn`） |

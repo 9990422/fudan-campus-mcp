@@ -207,7 +207,7 @@ async def fudan_academic_overview(
     view: Literal["agenda", "todo", "assignments"] = "agenda",
     course_keyword: ForumKeyword | None = None,
 ) -> overview.Result:
-    """按北京时间查今天、明天、本周、下周、未来 7 天（含今天）或最近 30 天的逾期作业。查 DDL 直接用 view=assignments，可传课名或代码，无需先查课程；含已交，仅列有截止日期的作业并返回详情 ID。agenda 默认今天，todo 默认本周。"""
+    """按北京时间查今天、明天、本周、下周、未来 7 天（含今天）或最近 30 天的逾期作业。查 DDL 直接用 view=assignments，可传课名或代码，无需先查课程；含已交，仅列有截止日期的作业并返回详情 ID。agenda 默认今天，todo 默认本周，排除已结束考试。"""
     result = await overview.query(live.OverviewQuery(
         source="overview", window=window or ("today" if view == "agenda" else "week"),
         assignments_only=view == "assignments", course_keyword=course_keyword,
@@ -679,9 +679,31 @@ TOOL_MODULES = {
 }
 
 
+TOOL_PRESETS = {
+    "daily": (
+        fudan_academic_overview, fudan_weekly_timetable, fudan_course_exams,
+        fudan_classroom_availability, fudan_library_occupancy, fudan_library_seats,
+        fudan_canteen_crowd, fudan_bus_schedule,
+    ),
+    "academic": TOOL_MODULES["academic"],
+    "selection": (
+        fudan_jw_semesters, fudan_jw_selected_courses, fudan_jw_lessons,
+        fudan_jw_syllabus, fudan_jw_curriculum, fudan_weekly_timetable,
+        fudan_forum_course_reviews,
+    ),
+    "full": None,  # Use the default module selection, including its opt-in rules.
+}
+
+
 def configure_tools(args):
-    modules = args.module or TOOL_MODULES
-    allowed = {tool for module in modules for tool in TOOL_MODULES[module]}
+    preset = TOOL_PRESETS.get(args.preset)
+    if preset is None:
+        modules = args.module or TOOL_MODULES
+        allowed = {tool for module in modules for tool in TOOL_MODULES[module]}
+    else:
+        allowed = set(preset)
+        if args.student_mail or args.student_mail_send:
+            allowed.update(TOOL_MODULES["mail"])
     if args.ecard:
         allowed.update(TOOL_MODULES["ecard"])
     elif "ecard" not in args.module:
@@ -880,12 +902,15 @@ def main():
     os.environ.pop("DEBUG", None)
     os.environ.pop("PWDEBUG", None)
     parser = argparse.ArgumentParser(description="个人复旦课务 MCP")
-    parser.set_defaults(read_only=False, module=[], student_mail=False, student_mail_send=False, ecard=False)
+    parser.set_defaults(read_only=False, module=[], preset=None, student_mail=False, student_mail_send=False, ecard=False)
     commands = parser.add_subparsers(dest="command")
     serve = commands.add_parser("serve", help="启动 stdio MCP")
     serve.add_argument("--read-only", action="store_true", help="只注册查询工具")
-    serve.add_argument("--module", action="append", choices=TOOL_MODULES, default=[],
-                       help="只注册指定模块，可重复选择")
+    selection = serve.add_mutually_exclusive_group()
+    selection.add_argument("--preset", choices=TOOL_PRESETS, default=None,
+                           help="按使用场景选择工具预设：daily / academic / selection / full")
+    selection.add_argument("--module", action="append", choices=TOOL_MODULES, default=[],
+                           help="只注册指定模块，可重复选择")
     serve.add_argument("--student-mail", action="store_true", help="在专用连接启用学生云邮箱工具")
     serve.add_argument("--student-mail-send", action="store_true", help="仅启用学生云邮箱发信工具")
     serve.add_argument("--ecard", action="store_true", help="在专用连接增开校园卡流水及汇总工具")
@@ -972,7 +997,7 @@ def main():
                     print("已保存到 Mac 钥匙串。")
         else:
             configure_tools(args)
-            if not args.module or "campus" in args.module:
+            if TOOL_PRESETS.get(args.preset) is None and (not args.module or "campus" in args.module):
                 grab.register(server, read_only=args.read_only)
             asyncio.run(_serve_stdio())
     except KeyboardInterrupt:
