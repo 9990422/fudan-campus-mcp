@@ -106,7 +106,9 @@ class Post(BaseModel):
     replies: int | None = None  # Floors of a thread besides the post itself.
     views: int | None = None
     likes: int | None = None
+    dislikes: int | None = None
     liked: bool | None = None  # The reader likes this floor.
+    disliked: bool | None = None  # The reader dislikes this floor. The forum keeps only one of the two.
     mine: bool | None = None  # The reader wrote this floor.
     excerpt: str | None = None
     truncated: bool = False
@@ -196,14 +198,16 @@ def read_posts(operation: str, payload, limit: int, *, offset: int = 0) -> list[
             ]
             items.append(Post(hole_id=row["id"], division_id=row["division_id"], anonyname=first_floor.get("anonyname"),
                               created_at=row.get("time_created"), updated_at=row.get("time_updated"),
-                              tags=tag_names or None, replies=row.get("reply"), views=row.get("view"), likes=first_floor.get("like"),
+                              tags=tag_names or None, replies=row.get("reply"), views=row.get("view"),
+                              likes=first_floor.get("like"), dislikes=first_floor.get("dislike"),
                               **excerpt(content, MAX_FIRST_FLOOR_TEXT)))
         elif not row.get("deleted"):
             ranking = row.get("ranking")
             is_first = ranking == 0 or (ranking is None and operation == "view" and offset == 0 and index == 0)
             text_limit = MAX_FIRST_FLOOR_TEXT if is_first else MAX_TEXT
             items.append(Post(hole_id=row["hole_id"], floor_id=row["id"], ranking=ranking, anonyname=row.get("anonyname"),
-                              created_at=row.get("time_created"), likes=row.get("like"), liked=row.get("liked"), mine=row.get("is_me"),
+                              created_at=row.get("time_created"), likes=row.get("like"), dislikes=row.get("dislike"),
+                              liked=row.get("liked"), disliked=row.get("disliked"), mine=row.get("is_me"),
                               **excerpt(row["content"], text_limit)))
     return items
 

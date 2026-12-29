@@ -134,22 +134,23 @@ class ForumTest(unittest.IsolatedAsyncioTestCase):
         hole = {"id": 32, "division_id": 1, "reply": 12, "view": 345, "floors": {"first_floor": floor}}
         for operation in ("latest", "favorites", "subscriptions", "my_holes"):
             post, = forum.read_posts(operation, [hole], 10)
-            self.assertEqual((post.replies, post.views, post.likes), (12, 345, 3))
+            self.assertEqual((post.replies, post.views, post.likes, post.dislikes), (12, 345, 3, 9))
         for operation in ("view", "search", "my_floors"):
             post, = forum.read_posts(operation, [floor], 10)
-            self.assertEqual((post.replies, post.views, post.likes), (None, None, 3))
+            self.assertEqual((post.replies, post.views, post.likes, post.dislikes), (None, None, 3, 9))
         # A count that the forum leaves out stays unknown and does not turn into 0.
         post, = forum.read_posts("latest", [{"id": 33, "division_id": 1}], 10)
-        self.assertEqual((post.replies, post.views, post.likes), (None, None, None))
+        self.assertEqual((post.replies, post.views, post.likes, post.dislikes), (None, None, None, None))
 
     def test_what_the_reader_did_is_kept_for_floors(self):
-        floor = {"hole_id": 32, "id": 64, "ranking": 1, "content": "虚构", "liked": True, "is_me": False}
+        floor = {"hole_id": 32, "id": 64, "ranking": 1, "content": "虚构", "is_me": False}
         for operation in ("view", "search", "my_floors"):
-            post, = forum.read_posts(operation, [floor], 10)
-            self.assertEqual((post.liked, post.mine), (True, False))
+            for liked, disliked in ((True, False), (False, True), (False, False)):
+                post, = forum.read_posts(operation, [{**floor, "liked": liked, "disliked": disliked}], 10)
+                self.assertEqual((post.liked, post.disliked, post.mine), (liked, disliked, False))
         # Unknown when the forum says nothing about it.
         post, = forum.read_posts("view", [{"hole_id": 32, "id": 64, "content": "虚构"}], 10)
-        self.assertEqual((post.liked, post.mine), (None, None))
+        self.assertEqual((post.liked, post.disliked, post.mine), (None, None, None))
 
     async def test_thread_defaults_to_thirty_and_accepts_fifty(self):
         with patch.object(forum, "query", new_callable=AsyncMock) as query:
