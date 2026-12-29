@@ -117,23 +117,44 @@ def _cookie_dict(cookie):
     )
 
 
-def _drop_route_cookie(client):
-    for cookie in list(client.cookies.jar):
-        if cookie.domain.lstrip(".") == VPN_HOST and cookie.name == "route":
-            client.cookies.jar.clear(cookie.domain, cookie.path, cookie.name)
+def _pin_route(client, response):
+    """Keep the cookies of this node only. Others may have answered in the meantime."""
+    for cookie in vpn_cookies(client):
+        client.cookies.jar.clear(cookie.domain, cookie.path, cookie.name)
+    client.cookies.extract_cookies(response)
 
 
-async def select_healthy_route(client, *, attempts: int = 8, probe_timeout: float = 3.5) -> bool:
-    """Probe WebVPN login until the load balancer assigns a responsive backend node."""
-    for _ in range(attempts):
-        _drop_route_cookie(client)
+async def select_healthy_route(client, *, attempts: int = 8, probe_timeout: float = 3.5, patience: float = .8) -> bool:
+    """Probe WebVPN login until the load balancer assigns a responsive backend node.
+
+    Some nodes never answer. Most take less than `patience`, so the next one is asked after that
+    while the first still has until `probe_timeout`.
+    """
+    async def probe():
+        request = client.build_request("GET", WEBVPN + "/login?cas_login=true", timeout=probe_timeout)
+        request.headers.pop("cookie", None)  # A route cookie would lead to the same node again.
         try:
-            response = await client.get(WEBVPN + "/login?cas_login=true", timeout=probe_timeout)
+            return await client.send(request)
         except httpx.TimeoutException:
-            continue
-        if response.status_code < 400:
-            return True
-    return False
+            return None
+
+    waiting = set()
+    try:
+        while attempts or waiting:
+            if attempts:
+                attempts -= 1
+                waiting.add(asyncio.create_task(probe()))
+            done, waiting = await asyncio.wait(waiting, timeout=patience if attempts else None,
+                                               return_when=asyncio.FIRST_COMPLETED)
+            for response in [task.result() for task in done]:
+                if response is not None and response.status_code < 400:
+                    _pin_route(client, response)
+                    return True
+        return False
+    finally:
+        for task in waiting:
+            task.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
 
 
 async def probe_healthy_route(*, attempts: int = 8, probe_timeout: float = 3.5) -> dict | None:
@@ -205,8 +226,15 @@ async def establish(credential):
                     trust_env=False, follow_redirects=False, timeout=8,
                     headers={"User-Agent": "Mozilla/5.0", "Origin": UIS, "Referer": f"{UIS}/ac/"},
                 ) as client:
-                    ticket = await issue_ticket(client, credential)
-                    if not await select_healthy_route(client):
+                    # The UIS has nothing to do with the node, so look for one meanwhile.
+                    route = asyncio.create_task(select_healthy_route(client))
+                    try:
+                        ticket = await issue_ticket(client, credential)
+                        healthy = await route
+                    finally:
+                        route.cancel()
+                        await asyncio.gather(route, return_exceptions=True)
+                    if not healthy:
                         last_stage = "no_headers"
                         continue
                     try:
