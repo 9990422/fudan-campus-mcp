@@ -13,19 +13,21 @@
 | 参数 | 作用 |
 | :--- | :--- |
 | `--read-only` | 屏蔽全部写入工具，仅注册查询工具 |
-| `--module <name>` | 按需加载模块，可重复指定（`academic`、`campus`、`forum`、`mail`、`ecard`）；默认加载前三者，不含 `mail` 与 `ecard` |
-| `--ecard` | 在当前模块集合上增开校园一卡通（`fudan_ecard`） |
-| `--student-mail` | 启用收件箱与读信；未加 `--read-only` 时同时开放发信 |
-| `--student-mail-send` | 仅启用发信工具（即使同时传了 `--module mail` 也不开放读信；受 `--read-only` 屏蔽） |
+| `--module <name>` | 按需加载模块，可重复指定（`academic`、`campus`、`forum`、`mail`、`ecard`）；指定时不探测凭据。默认 `serve` 与 `--preset full` 加载前三者并按已保存凭据自动加入只读 `ecard` 与（Linux）`mail` 读信 |
+| `--no-auto-tools` | 禁用默认 `serve` 与 `--preset full` 进程启动时的凭据自动探测（显式扩展开关不受影响） |
+| `--ecard` | 显式增开校园一卡通（`fudan_ecard`） |
+| `--student-mail` | 显式启用收件箱与读信；未加 `--read-only` 时同时开放发信 |
+| `--student-mail-send` | 仅启用发信工具（**不自动增加读信**，即使已保存邮箱专用密码或同时传了 `--module mail`；受 `--read-only` 屏蔽） |
 
 常用启动组合（精确工具数量与 schema 见 [tools.md](tools.md)）：
 
 ```sh
-./deploy/stdio                                         # 只读默认入口（教务 + 校园空间 + 茶楼）
-uv run --no-sync python -m fdu_mcp serve --read-only --module academic  # 最推荐新手：仅教务与 eLearning
-./deploy/stdio --ecard --student-mail                  # 只读增开校园一卡通与邮箱读信
-uv run --no-sync python -m fdu_mcp serve               # 读写模式（开放预约、取消、抢场登记/撤销、茶楼发帖/回帖）
-uv run --no-sync python -m fdu_mcp serve --student-mail --ecard  # 全功能读写
+./deploy/stdio                                         # 只读默认入口（按已保存凭据自动加入只读一卡通与 Linux 邮箱读信）
+./deploy/stdio --no-auto-tools                         # 只读默认入口，禁用凭据自动探测
+uv run --no-sync python -m fdu_mcp serve --read-only --module academic  # 最推荐新手：仅教务与 eLearning（不探测）
+./deploy/stdio --ecard --student-mail                  # 只读显式增开校园一卡通与邮箱读信
+uv run --no-sync python -m fdu_mcp serve               # 读写模式（开放预约、取消、抢场登记/撤销、茶楼发帖/回帖；发信须显式开启）
+uv run --no-sync python -m fdu_mcp serve --student-mail --ecard  # 全功能读写（含发信）
 ```
 
 ### `--read-only` 屏蔽范围与 `confirm` 规则
@@ -70,9 +72,11 @@ uv run --no-sync python -m fdu_mcp login # Linux / Windows / 通用方式
 
 会话过期且跳回官方 UIS 登录页时，如已托管凭据、无验证码/二次验证且不存在对应失败冷却标记（如 `automatic-login.pending`、`elearning-login.pending`、`library-login.pending`、`canteen-login.pending`、`ecard-login.pending`、`ehall-login.pending`、`notices-login.pending`、`forum/uis-manual-login-required`），程序会尝试自动提交一次；失败即写入标记避免重复尝试。
 
-- **macOS（系统钥匙串）**：先运行 `./deploy/build-keychain-mac`，再用 `uv run --no-sync python -m fdu_mcp store-login` 无回显存入（同时清除 `automatic-login.pending`）；移除用 `forget-login`。状态目录为 `~/Library/Application Support/fudan-course-mcp`，[deploy/login-mac](../deploy/login-mac) 会自动执行 `tmutil addexclusion`。
-- **Windows（DPAPI）**：需 `pywin32`，状态目录为 `%LOCALAPPDATA%\fudan-course-mcp`。运行 `store-login` 保存 UIS 凭据（`uis-credential.dpapi`），可选 `store-otp` 保存食堂动态口令种子（`uis-otp.dpapi`，会清除 `canteen-login.pending`）；`forget-otp` 仅删种子，`forget-login` 一并删除两者。退出浏览器时 `win-session-cookies.dpapi` 仅保存带明确有效期且未过期的复旦域 Cookie（恢复时即消费删除）；未装 Chrome 时回退 Edge 并保持 `--disable-sync`。
-- **Linux（`systemd-creds` + `sudoers`）**：[deploy/rn-credentials-admin.py](../deploy/rn-credentials-admin.py) 仅限 `root` 运行，以 `systemd-creds --with-key=host` 将凭据写入 `/var/lib/fudan-mcp-secrets/`（目录 `0700`、文件 `0600`），配套只读解密脚本 `deploy/read-rn-*` 与 `NOPASSWD: NOLOG_INPUT: NOLOG_OUTPUT:` 的 `sudoers` 模板（配置后用 `visudo -cf` 与 `visudo -c` 校验）。请先确认所需的读取助手已安装且可执行。以下命令按需单独运行，管理员通过标准输入提供一行 JSON，输入后按 Ctrl+D 结束（如 `{"username":"学号","password":"密码"}`）：
+默认 `serve` 或 `--preset full`（未传 `--module`、`--no-auto-tools` 且未同时显式指定 `--ecard` 与邮箱开关）进程启动时，会**仅探测本地已保存凭据是否存在**（不存新凭据、不联网、不解密），按结果自动加入只读工具：UIS 凭据 → 一卡通（`ecard`）；Linux 邮箱专用密码 → 收件箱读信（不启用发信，且 `--student-mail-send` 不会自动增加读信）。`daily`/`selection`/`academic` 预设与 `--module` 不探测。
+
+- **macOS（系统钥匙串）**：先运行 `./deploy/build-keychain-mac`，再用 `uv run --no-sync python -m fdu_mcp store-login` 无回显存入（同时清除 `automatic-login.pending`）；移除用 `forget-login`。状态目录为 `~/Library/Application Support/fudan-course-mcp`，[deploy/login-mac](../deploy/login-mac) 会自动执行 `tmutil addexclusion`。**升级时须重新运行 `./deploy/build-keychain-mac` 重建 `keychain-helper`**，以支持无弹窗的 `exists` 探测。
+- **Windows（DPAPI）**：需 `pywin32`，状态目录为 `%LOCALAPPDATA%\fudan-course-mcp`。探测仅检查 `uis-credential.dpapi` 文件是否存在且非空（不解密、不联网）。运行 `store-login` 保存 UIS 凭据（`uis-credential.dpapi`），可选 `store-otp` 保存食堂动态口令种子（`uis-otp.dpapi`，会清除 `canteen-login.pending`）；`forget-otp` 仅删种子，`forget-login` 一并删除两者。退出浏览器时 `win-session-cookies.dpapi` 仅保存带明确有效期且未过期的复旦域 Cookie（恢复时即消费删除）；未装 Chrome 时回退 Edge 并保持 `--disable-sync`。
+- **Linux（`systemd-creds` + `sudoers`）**：[deploy/rn-credentials-admin.py](../deploy/rn-credentials-admin.py) 仅限 `root` 运行，以 `systemd-creds --with-key=host` 将凭据写入 `/var/lib/fudan-mcp-secrets/`（目录 `0700`、文件 `0600`），配套只读解密脚本 `deploy/read-rn-*` 与 `NOPASSWD: NOLOG_INPUT: NOLOG_OUTPUT:` 的 `sudoers` 模板（配置后用 `visudo -cf` 与 `visudo -c` 校验）。**升级时须同步更新两份 helper（[deploy/read-rn-credential](../deploy/read-rn-credential)、[deploy/read-rn-mail-credential](../deploy/read-rn-mail-credential)，含 `# fdu-mcp-supports-check`）以及对应的两份 sudoers（[deploy/rn-credentials.sudoers](../deploy/rn-credentials.sudoers)、[deploy/rn-mail-credential.sudoers](../deploy/rn-mail-credential.sudoers)）以支持精确的 `--check` 参数**，否则默认模式不会自动探测对应只读工具。以下命令按需单独运行，管理员通过标准输入提供一行 JSON，输入后按 Ctrl+D 结束（如 `{"username":"学号","password":"密码"}`）：
   ```sh
   sudo /usr/bin/python3 /opt/fudan-course-mcp/deploy/rn-credentials-admin.py store        # UIS 凭据
   sudo /usr/bin/python3 /opt/fudan-course-mcp/deploy/rn-credentials-admin.py store-forum  # 茶楼凭据（自动带 revision）
@@ -102,7 +106,7 @@ uv run --no-sync python -m fdu_mcp login # Linux / Windows / 通用方式
    sudo /usr/bin/python3 /opt/fudan-course-mcp/deploy/rn-credentials-admin.py store-mail   # stdin 传 {"username":"学号@m.fudan.edu.cn","password":"专用密码"}
    ```
    停用时将子命令换成 `remove-mail`，也可在网页端撤销专用密码。
-3. 启用方式：默认模块集合不含邮箱工具；传入 `--student-mail`（或仅读信时传 `--module mail`）开启收件箱与读信，未加 `--read-only` 且传 `--student-mail` 或 `--student-mail-send` 时开放发信。
+3. 启用方式：默认 `serve` 或 `--preset full` 在 Linux 检测到已保存邮箱专用密码（且未传 `--no-auto-tools` 或 `--student-mail-send`）时自动加入收件箱读信，不开放发信；`--module` 或 `daily`/`selection`/`academic` 预设不探测。显式传 `--student-mail`（或仅读信时传 `--module mail`）开启读信；发信必须显式传 `--student-mail` 或 `--student-mail-send` 且未加 `--read-only`（`--student-mail-send` 不自动增加读信）。
 4. **隐私与附件边界**：
    - 收件箱查询与读信使用 `INBOX` 只读模式和 `BODY.PEEK`，不修改未读状态。关键词检索单次最多核对 `200` 封及每封前 `64 KiB`；触及上限或正文截断时返回 `partial`。
    - `fudan_student_mail_send` 支持通过 OpenAI `fileParams` 传入可选附件：最多 `5` 个，单文件 ≤ `10 MiB`，总计 ≤ `15 MiB`；下载要求不含凭据且解析为公网 IP 的 HTTPS 链接，固定 IP 连接、不走环境代理（`trust_env=False`）、最多 `3` 次重定向、仅允许 `identity` 编码且不复用 Cookie。

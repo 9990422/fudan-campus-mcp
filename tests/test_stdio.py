@@ -19,6 +19,8 @@ browser.state_dir = lambda: temporary_state
 os.environ.pop("FDU_FORUM_CLI", None)
 os.environ.pop("FDU_FORUM_CONNECTION", None)
 from fdu_mcp.__main__ import main
+from fdu_mcp import credentials
+credentials.configured_modules = lambda root: set()
 sys.argv[1:] = ['serve', *sys.argv[2:]]
 main()
 """
@@ -158,6 +160,34 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(names.isdisjoint(GRAB_TOOLS))
                         if expect_all_read_only:
                             self.assertTrue(all(tool.annotations.readOnlyHint for tool in tools))
+
+    async def test_saved_credentials_only_add_queries_to_default_scope(self):
+        card = {"fudan_ecard"}
+        inbox = {"fudan_student_inbox", "fudan_student_mail_read"}
+        send = {"fudan_student_mail_send"}
+        both = {"ecard", "mail"}
+        cases = (
+            ([], {"ecard"}, card),
+            ([], {"mail"}, inbox),
+            ([], both, card | inbox),
+            (["--preset", "full", "--read-only"], both, card | inbox),
+            (["--student-mail-send"], both, card | send),
+            (["--student-mail"], both, card | inbox | send),
+            (["--no-auto-tools"], None, set()),
+            (["--no-auto-tools", "--ecard"], None, card),
+            (["--module", "campus"], None, set()),
+            (["--preset", "daily"], None, set()),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            for args, saved, expected in cases:
+                with self.subTest(args=args):
+                    probe = repr(saved) if saved else 'sys.exit("unexpected discovery")'
+                    start = START.replace("lambda root: set()", "lambda root: " + probe)
+                    params = StdioServerParameters(command=sys.executable, args=["-c", start, temp, *args])
+                    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+                        await session.initialize()
+                        names = {t.name for t in (await session.list_tools()).tools}
+                        self.assertEqual(names & (card | inbox | send), expected)
 
     def test_preset_and_module_are_mutually_exclusive(self):
         with tempfile.TemporaryDirectory() as temp:

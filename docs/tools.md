@@ -33,6 +33,8 @@ uv run --no-sync python scripts/generate_tools.py --check
 | 读写 · 仅学生云邮箱（含发信） | `serve --module mail --student-mail` | 4 | 3 | 1 |
 | 读写 · 全功能（含邮箱与一卡通） | `serve --student-mail --ecard` | 48 | 40 | 8 |
 
+> 表中数量以未保存凭据为准。默认和 full 模式可自动增加一卡通查询（1 项）及邮箱查询（2 项），可用 `--no-auto-tools` 关闭。
+>
 > 说明：`fudan_system_status` 始终挂载，不受 `--preset`、`--module` 或 `--read-only` 过滤；定时抢场工具（`fudan_venue_grab_*`）随 `campus` 模块挂载，在 `--read-only` 下仅保留 `fudan_venue_grab_status`；`deploy/stdio` 脚本默认以 `serve --read-only` 启动。
 
 ## 模块汇总

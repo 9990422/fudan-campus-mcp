@@ -112,7 +112,7 @@ uv run --no-sync python -m fdu_mcp login
 
 ### 部署脚本与直接调用 `python -m fdu_mcp`
 
-仓库提供的两个启动脚本会自动切换工作目录到仓库根目录，并默认以 **只读模式（`--read-only`）** 启动（**不会**默认启用学生云邮箱或校园一卡通）：
+仓库提供的两个启动脚本会自动切换工作目录到仓库根目录，并默认以 **只读模式（`--read-only`）** 启动（进程启动时仍按下方规则根据已保存凭据自动加入只读工具，发信保持关闭）：
 
 - **macOS / Linux**：[deploy/stdio](../deploy/stdio)
   ```sh
@@ -134,21 +134,24 @@ uv run --no-sync python -m fdu_mcp login
 | `daily` | 日程与作业、周课表、考试、空教室、图书馆人数和空座、食堂人流、校车 |
 | `selection` | 学期、已选课程、开课查询、大纲、培养方案、周课表、旦挞课评 |
 | `academic` | 教务与 eLearning，工具范围同 `--module academic` |
-| `full` | 等同于不指定预设，加载教务、校园、旦挞。邮箱和一卡通仍需显式启用 |
+| `full` | 等同于不指定预设，加载教务、校园、旦挞，并按已保存凭据自动加入只读一卡通与（Linux）邮箱读信；发信仍须显式开启 |
 
 `--preset` 与 `--module` 不能同时使用。预设不会改变启动脚本的只读限制。工具数见[自动生成的清单](tools.md)。
 
-保存账号不会自动增加工具。如果希望每次启动都能查饭卡和读邮件，可将只读脚本的参数固定为 `["--preset", "daily", "--ecard", "--student-mail"]`。一卡通使用 UIS 登录，学生邮箱另需[客户端专用密码](authentication.md)。
+**默认自动探测仅在未指定 `--module` 的 `serve` 或 `--preset full` 下执行**：仅检查本地已保存凭据是否存在（不存新凭据、不联网），UIS 对应一卡通只读，Linux 邮箱专用密码对应收件箱读信，发信仍须显式开启；可加 `--no-auto-tools` 禁用探测。`daily`、`selection`、`academic` 预设与 `--module` **不探测**，如需同时查饭卡和读邮件，请显式传入扩展开关，例如 `["--preset", "daily", "--ecard", "--student-mail"]`。一卡通使用 UIS 登录，学生邮箱另需[客户端专用密码](authentication.md)。
 
 ### `serve` 参数规则
 
 以下规则对应 `fdu_mcp/__main__.py` 的 `configure_tools` 与 `grab.register`：
 
 - **`--read-only`**：移除全部写入工具（图书馆预约、体育场馆预约/取消、定时抢场登记/撤销、茶楼回帖与发帖、邮件发送），并在定时抢场工具中仅保留查询状态（`fudan_venue_grab_status`）。
-- **`--module <模块>`**（可重复，可选值：`academic`、`campus`、`forum`、`mail`、`ecard`）：未指定模块或预设时默认加载 `academic`、`campus`、`forum`（不含 `ecard` 与 `mail`）。`fudan_system_status` 始终注册；`fudan_venue_grab_status` 在默认模式、`full` 预设或显式选择 `campus` 模块时注册。
-- **`--ecard`**：在当前模块集合上增开 `ecard` 模块（即使 `--module` 未列出 `ecard` 也会加入）。
-- **`--student-mail`**：启用学生云邮箱工具（配合 `--read-only` 时仅开放只读检索与读信；不加 `--read-only` 时同时开放发信）。**注意**：若同时传入了 `--module`，`--student-mail` **不会**自动添加 `mail` 模块，必须同时写上 `--module mail`（或省略 `--module`）。
-- **`--student-mail-send`**：仅启用邮件发信工具（不含收件箱检索与读信；若同时加了 `--read-only`，发信工具仍会被移除）。同样若传入了 `--module`，需包含 `--module mail`。
+- **`--module <模块>`**（可重复，可选值：`academic`、`campus`、`forum`、`mail`、`ecard`）：指定后**不探测**已保存凭据。未指定模块或预设（或使用 `--preset full`）时默认加载 `academic`、`campus`、`forum`，并按已保存凭据自动加入只读 `ecard` 与（Linux）`mail` 读信。`fudan_system_status` 始终注册；`fudan_venue_grab_status` 在默认模式、`full` 预设或显式选择 `campus` 模块时注册。
+- **`--no-auto-tools`**：在默认 `serve` 或 `--preset full` 下禁用凭据自动探测（显式扩展开关不受影响）。
+- **`--ecard`**：在当前模块集合上显式增开 `ecard` 模块（即使 `--module` 未列出 `ecard` 也会加入）。
+- **`--student-mail`**：显式启用学生云邮箱工具（配合 `--read-only` 时仅开放只读检索与读信；不加 `--read-only` 时同时开放发信）。**注意**：若同时传入了 `--module`，`--student-mail` **不会**自动添加 `mail` 模块，必须同时写上 `--module mail`（或省略 `--module`）。
+- **`--student-mail-send`**：仅启用邮件发信工具（**不自动增加读信**，即使已保存邮箱专用密码或同时传了 `--module mail`；若同时加了 `--read-only`，发信工具仍会被移除）。
+
+> **升级提示**：自动探测依赖本地无弹窗检查——macOS 需重建 `keychain-helper`，Windows 直接检查 `uis-credential.dpapi`，Linux 需同步更新两份 `read-rn-*` helper 与对应 `sudoers` 以支持精确 `--check`。详见[自动重登与凭据托管](authentication.md#进阶自动重登与凭据托管)。
 
 ### 常见启动场景对照
 
@@ -158,9 +161,9 @@ uv run --no-sync python -m fdu_mcp login
 | :--- | :--- | :--- |
 | **只读 · 仅教务与 eLearning（推荐起步）** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --module academic` | 仅加载教务、eLearning 和服务状态 |
 | **只读 · 教务 + 校园空间** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --module academic --module campus` | 含空教室、图书馆空座、食堂、宿舍电量、校车、体育馆可约时段与抢场状态查询 |
-| **只读 · 默认入口（教务 + 校园空间 + 茶楼）** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio` | 默认只读，不含校园一卡通与学生云邮箱 |
+| **只读 · 默认入口（教务 + 校园空间 + 茶楼）** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio` | 默认只读；按已保存凭据自动加入只读一卡通与（Linux）邮箱读信，发信保持关闭；加 `--no-auto-tools` 可关闭探测 |
 | **只读 · 仅旦挞茶楼** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --module forum` | 仅茶楼与课评只读工具（新能力需 `FDU_FORUM_CONNECTION=webvpn`） |
-| **只读 · 默认 + 校园一卡通** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --ecard` | 在默认只读入口上增开饭卡余额、流水与汇总 |
+| **只读 · 默认 + 校园一卡通** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --ecard` | 显式增开饭卡余额、流水与汇总（适合未探测或需强制开启时） |
 | **只读 · 仅校园一卡通** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --module ecard` | 仅校园一卡通工具 |
 | **只读 · 含邮箱与饭卡** | `/绝对路径/to/fudan-campus-mcp/deploy/stdio --student-mail --ecard` | 开放全部只读工具（邮箱仅收件箱检索与读信） |
 | **读写 · 含预约与茶楼发布** | `.venv/bin/python -m fdu_mcp serve`（须设 `cwd` 为仓库根目录） | 在默认模块上开放预约、取消、茶楼回帖/发帖与定时抢场登记/撤销（见下方确认规则） |

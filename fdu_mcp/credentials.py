@@ -26,6 +26,9 @@ WIN_CREDENTIAL_FILE = "uis-credential.dpapi"
 WIN_OTP_FILE = "uis-otp.dpapi"
 RN_HELPER = Path("/opt/fudan-course-mcp/deploy/read-rn-credential")
 RN_FORUM_HELPER = RN_HELPER.with_name("read-rn-forum-credential")
+RN_MAIL_HELPER = RN_HELPER.with_name("read-rn-mail-credential")
+RN_CHECK_MARKER = b"# fdu-mcp-supports-check"
+CHECK_TIMEOUT = 2
 ACCOUNT_SELECTOR = (
     'input[autocomplete="username"]:visible, input[name="username"]:visible, '
     'input[placeholder*="学工号"]:visible, input[placeholder*="学号"]:visible, '
@@ -171,6 +174,68 @@ def read_rn_credential(helper: Path) -> bytes | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     return result.stdout if result.returncode == 0 and 0 < len(result.stdout) <= 4096 else None
+
+
+def _dpapi_file_present(path: Path) -> bool:
+    if win32crypt is None:
+        return False
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _presence_check(command: list[str]) -> bool:
+    try:
+        result = subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=CHECK_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _mac_keychain_exists(root: Path) -> bool:
+    helper = root / "keychain-helper"
+    try:
+        return helper.is_file() and _presence_check([str(helper), "exists"])
+    except OSError:
+        return False
+
+
+def _rn_helper_supports_check(helper: Path) -> bool:
+    # Legacy readers ignore arguments and would decrypt even for --check.
+    try:
+        if not helper.is_file():
+            return False
+        with helper.open("rb") as handle:
+            content = handle.read(8192)
+    except OSError:
+        return False
+    return RN_CHECK_MARKER in content.splitlines()
+
+
+def _rn_credential_exists(helper: Path) -> bool:
+    if sys.platform != "linux" or not _rn_helper_supports_check(helper):
+        return False
+    return _presence_check(["/usr/bin/sudo", "-n", str(helper), "--check"])
+
+
+def configured_modules(root: Path) -> set[str]:
+    modules: set[str] = set()
+    if sys.platform == "win32":
+        if _dpapi_file_present(root / WIN_CREDENTIAL_FILE):
+            modules.add("ecard")
+    elif sys.platform == "darwin":
+        if _mac_keychain_exists(root):
+            modules.add("ecard")
+    elif sys.platform == "linux":
+        if _rn_credential_exists(RN_HELPER):
+            modules.add("ecard")
+        if _rn_credential_exists(RN_MAIL_HELPER):
+            modules.add("mail")
+    return modules
 
 
 def reset_attempt(root: Path, *, attempt_file: str = ATTEMPT) -> None:
